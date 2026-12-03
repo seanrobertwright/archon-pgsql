@@ -36,7 +36,7 @@ import { utcNowIso, utcStamp } from './timestamps';
 export const REHEARSAL_DATABASE = 'archon_rehearsal';
 /** The database preflight creates; the skill connects to it to create and drop its own. */
 const ADMIN_DATABASE = 'archon';
-const ATTEMPT_NAME = /^rehearsal-\d{8}T\d{6}Z$/;
+const ATTEMPT_NAME = /^rehearsal-\d{8}T\d{9}Z$/;
 
 /** What `rehearse-begin` hands the host: the attempt folder's name and the URL Archon should use. */
 export interface Handoff {
@@ -152,7 +152,7 @@ export async function rehearseBegin(facts: HostFacts, out: Output, replace: bool
       await mkdir(attemptsDir(facts), { recursive: true, mode: 0o700 });
       await mkdir(dir, { mode: 0o700 }).catch((error: unknown) => {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        throw new Error(`The attempt folder ${attempt} already exists. Wait a second and run rehearse again.`);
+        throw new Error(`The attempt folder ${attempt} already exists. Run rehearse again.`);
       });
       out.info(`Taking a Snapshot of ${hostPath(facts, 'archon.db')} into ${hostPath(facts, 'archon-pgsql', 'attempts', attempt)}`);
       const started = performance.now();

@@ -127,7 +127,7 @@ $handoff = & docker @cliArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $parts = ([string]($handoff | Select-Object -Last 1)).Split("`t")
 $attempt = $parts[0]
-if ($parts.Count -ne 2 -or $attempt -notmatch '^rehearsal-\d{8}T\d{6}Z$') {
+if ($parts.Count -ne 2 -or $attempt -notmatch '^rehearsal-\d{8}T\d{9}Z$') {
   [Console]::Error.WriteLine('archon-pgsql: rehearse-begin returned no attempt name.')
   exit 1
 }

@@ -79,7 +79,7 @@ describe('rehearse', () => {
       expect(await liveHashes()).toEqual(before);
 
       const attempt = await newestAttempt();
-      expect(attempt).toMatch(/rehearsal-\d{8}T\d{6}Z$/);
+      expect(attempt).toMatch(/rehearsal-\d{8}T\d{9}Z$/);
       const record = (await Bun.file(join(attempt, 'rehearsal.json')).json()) as {
         outcome: string;
         durations: { copyMs: number; verifyMs: number };
