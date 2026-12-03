@@ -14,9 +14,17 @@ export interface CountFailure {
   target: number;
 }
 
+/** A difference in what Archon itself reports from the Snapshot and from the Target (Migration only). */
+export interface ArchonFailure {
+  check: 'workflow runs' | 'doctor';
+  /** What differs, by run id, field name or check name; never a stored value. */
+  detail: string;
+}
+
 export interface VerificationFailure {
   counts: CountFailure[];
   checksums: ChecksumFailure[];
+  archon?: ArchonFailure[];
 }
 
 export interface SectionContext {
@@ -30,7 +38,7 @@ export interface SectionContext {
 
 /**
  * The failure signature: which check failed in which table, and for checksums which columns and
- * whether rows went missing. Two Attempts that fail the same way have the same signature.
+ * whether rows went missing, then which of Archon's own reports differed. Two Attempts that fail the same way have the same signature.
  */
 export function failureSignature(failure: VerificationFailure): string {
   const parts = [
@@ -41,6 +49,7 @@ export function failureSignature(failure: VerificationFailure): string {
       if (f.onlyInTarget > 0) what.push('(extra in target)');
       return `checksum:${f.table}[${what.join(',')}]`;
     }),
+    ...(failure.archon ?? []).map((f) => `archon:${f.check.replace(/ /g, '-')}`),
   ];
   return parts.sort().join(' ');
 }
@@ -98,6 +107,7 @@ export function renderSection(failure: VerificationFailure, ctx: SectionContext)
       (f) => `| ${cell(f.table)} | row count | ${String(f.source)} rows in SQLite, ${String(f.target)} in PostgreSQL |`,
     ),
     ...failure.checksums.map((f) => `| ${cell(f.table)} | checksum | ${cell(rowsSummary(f))} |`),
+    ...(failure.archon ?? []).map((f) => `| (Archon) | ${f.check} | ${cell(f.detail)} |`),
     '',
   ];
   if (failure.checksums.length > 0) {

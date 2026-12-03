@@ -9,7 +9,7 @@
     "lint:md": "markdownlint-cli2",
     "check:strings": "bash scripts/check-banned-strings.sh",
     "check": "bun run typecheck && bun run lint && bun run lint:md && bun run check:strings",
-    "test": "bun test"
+    "test": "bun test --parallel=4"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

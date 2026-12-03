@@ -78,3 +78,18 @@ test('credential-like columns and tables are sensitive', () => {
   expect(isSensitive('remote_agent_sessions', 'refresh_token')).toBe(true);
   expect(isSensitive('remote_agent_conversations', 'hidden')).toBe(false);
 });
+
+test("a Migration's Archon-level failures enter the signature and the table, without values", () => {
+  const archon: VerificationFailure = {
+    counts: [],
+    checksums: [],
+    archon: [
+      { check: 'workflow runs', detail: '1 run(s) differ (fields: status)' },
+      { check: 'doctor', detail: 'Database: ✓ on SQLite, ✗ on PostgreSQL' },
+    ],
+  };
+  expect(failureSignature(archon)).toBe('archon:doctor archon:workflow-runs');
+  const section = renderSection(archon, context);
+  expect(section).toContain('| (Archon) | workflow runs | 1 run(s) differ (fields: status) |');
+  expect(section).toContain('| (Archon) | doctor | Database: ✓ on SQLite, ✗ on PostgreSQL |');
+});

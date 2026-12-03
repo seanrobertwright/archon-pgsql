@@ -22,4 +22,4 @@ jobs:
       - run: bun run check
       - name: shellcheck
         run: shellcheck install.sh skills/archon-pgsql/bin/archon-pgsql scripts/check-banned-strings.sh .githooks/pre-commit tests/fixtures/fake-archon/archon
-      - run: bun test
+      - run: bun run test

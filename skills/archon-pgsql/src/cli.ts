@@ -1,6 +1,8 @@
+import { MIGRATION, parseAttemptName, parseExitCode, REHEARSAL } from './attempt';
 import { readHostFacts } from './config';
+import { migrateBegin, migrateCopy, migrateFinish, quiesceCheck } from './migrate';
 import { preflight, type Output } from './preflight';
-import { parseAttemptName, parseExitCode, rehearseBegin, rehearseFinish } from './rehearse';
+import { rehearseBegin, rehearseFinish, type Handoff } from './rehearse';
 import { revertToSource, switchToTarget } from './switch';
 
 const USAGE = `Usage: archon-pgsql <command>
@@ -13,6 +15,14 @@ Commands:
                        content checksums.
                        --replace drops a leftover archon_rehearsal database first
                        --retry runs the next Attempt of the newest failed Rehearsal, on its Snapshot
+  quiesce-check        Run while Archon is up, before stopping it for a Migration: checks the approved
+                       Restart plan, a Rehearsal passed with this skill and Archon version, and that no
+                       workflow run is running.
+  migrate [--retry]    Run after Archon is stopped: takes a Snapshot of archon.db, -wal and -shm,
+                       copies it into a new PostgreSQL database built by the installed Archon, and
+                       verifies it: row counts, content checksums, and Archon's own run list and
+                       doctor report on both sides. A pass makes it the Target database.
+                       --retry runs the next Attempt of the newest failed Migration, on its Snapshot
   switch               Point Archon at the Target database: sets only the DATABASE_URL line of the
                        Archon home's env file, after a backup. Restart Archon afterwards.
   revert               Point Archon back at its SQLite database: restores the DATABASE_URL line it
@@ -33,6 +43,13 @@ function output(infoToStderr: boolean): Output {
       console.error(`refused: ${line}`);
     },
   };
+}
+
+/** Prints a first step's handoff, one tab-separated line, for the entry point. */
+function writeHandoff(handoff: Handoff | null): number {
+  if (!handoff) return 1;
+  process.stdout.write(`${handoff.attempt}\t${handoff.url}\n`);
+  return 0;
 }
 
 function usageError(message: string): number {
@@ -57,7 +74,9 @@ async function main(args: string[]): Promise<number> {
       if (rest.length > 0) return usageError('revert takes no arguments.');
       return revertToSource(readHostFacts(process.env), output(false));
     case 'rehearse':
-      return usageError('run rehearse through bin/archon-pgsql, which runs Archon on the host between its steps.');
+    case 'migrate':
+    case 'quiesce-check':
+      return usageError(`run ${command} through bin/archon-pgsql, which runs Archon on the host.`);
     case 'rehearse-begin': {
       // Internal: the entry point's first Rehearsal step. Its stdout is one line for the entry point.
       const flags = new Set(rest);
@@ -68,14 +87,40 @@ async function main(args: string[]): Promise<number> {
         replace: flags.has('--replace'),
         retry: flags.has('--retry'),
       });
-      if (!handoff) return 1;
-      process.stdout.write(`${handoff.attempt}\t${handoff.url}\n`);
-      return 0;
+      return writeHandoff(handoff);
     }
     case 'rehearse-finish': {
       // Internal: the entry point's last Rehearsal step, after Archon built its schema.
       if (rest.length !== 2) return usageError('rehearse-finish takes an attempt name and an exit code.');
-      return rehearseFinish(readHostFacts(process.env), output(false), parseAttemptName(rest[0]), parseExitCode(rest[1]));
+      const attempt = parseAttemptName(REHEARSAL, command, rest[0]);
+      return rehearseFinish(readHostFacts(process.env), output(false), attempt, parseExitCode(command, rest[1]));
+    }
+    case 'quiesce-check-run': {
+      // Internal: stdin is `archon workflow runs --all --json` output; the argument its exit code.
+      if (rest.length !== 1) return usageError('quiesce-check-run takes an exit code.');
+      const code = parseExitCode(command, rest[0]);
+      return quiesceCheck(readHostFacts(process.env), output(false), await Bun.stdin.text(), code);
+    }
+    case 'migrate-begin': {
+      // Internal: the entry point's first Migration step. Its stdout is one line for the entry point.
+      if (rest.length > 1 || (rest.length === 1 && rest[0] !== '--retry')) {
+        return usageError('migrate takes no arguments other than --retry.');
+      }
+      const handoff = await migrateBegin(readHostFacts(process.env), output(true), { retry: rest[0] === '--retry' });
+      return writeHandoff(handoff);
+    }
+    case 'migrate-copy': {
+      // Internal: after Archon built its schema in the Attempt's database.
+      if (rest.length !== 2) return usageError('migrate-copy takes an attempt name and an exit code.');
+      const attempt = parseAttemptName(MIGRATION, command, rest[0]);
+      return migrateCopy(readHostFacts(process.env), output(false), attempt, parseExitCode(command, rest[1]));
+    }
+    case 'migrate-finish': {
+      // Internal: after the host ran Archon's run list and doctor on both sides.
+      if (rest.length !== 5) return usageError('migrate-finish takes an attempt name and four exit codes.');
+      const attempt = parseAttemptName(MIGRATION, command, rest[0]);
+      const [sqliteRuns = 1, sqliteDoctor = 1, pgRuns = 1, pgDoctor = 1] = rest.slice(1).map((code) => parseExitCode(command, code));
+      return migrateFinish(readHostFacts(process.env), output(false), attempt, { sqliteRuns, sqliteDoctor, pgRuns, pgDoctor });
     }
     default:
       return usageError(`unknown command "${command}".`);
