@@ -31,10 +31,13 @@ archon_home=$(CDPATH='' cd -- "$archon_home" && pwd -P)
 
 archon_bin=${ARCHON_PGSQL_ARCHON_BIN:-archon}
 ARCHON_PGSQL_ARCHON_VERSION=''
+ARCHON_PGSQL_ARCHON_COMMIT=''
 project_envs=''
 mounts=()
 if command -v "$archon_bin" >/dev/null 2>&1; then
-  ARCHON_PGSQL_ARCHON_VERSION=$("$archon_bin" version 2>/dev/null | head -n 1 || true)
+  version_out=$("$archon_bin" version 2>/dev/null || true)
+  ARCHON_PGSQL_ARCHON_VERSION=$(printf '%s\n' "$version_out" | head -n 1)
+  ARCHON_PGSQL_ARCHON_COMMIT=$(printf '%s\n' "$version_out" | sed -n 's/^[[:space:]]*Git commit:[[:space:]]*//p' | head -n 1)
   index=0
   # `archon project list` prints a header, then one tab-separated row per project; PATH is column 5.
   while IFS= read -r project_path; do
@@ -52,7 +55,7 @@ ARCHON_PGSQL_SHELL_BETTER_AUTH=''
 if [ -n "${BETTER_AUTH_SECRET-}" ]; then ARCHON_PGSQL_SHELL_BETTER_AUTH=1; fi
 ARCHON_PGSQL_HOST_HOME=$archon_home
 ARCHON_PGSQL_PROJECT_ENVS=$project_envs
-export ARCHON_PGSQL_ARCHON_VERSION ARCHON_PGSQL_SHELL_DATABASE_URL ARCHON_PGSQL_SHELL_BETTER_AUTH \
+export ARCHON_PGSQL_ARCHON_VERSION ARCHON_PGSQL_ARCHON_COMMIT ARCHON_PGSQL_SHELL_DATABASE_URL ARCHON_PGSQL_SHELL_BETTER_AUTH \
   ARCHON_PGSQL_HOST_HOME ARCHON_PGSQL_PROJECT_ENVS
 
 socket=/var/run/docker.sock
@@ -69,18 +72,67 @@ for name in ARCHON_PGSQL_CONTAINER ARCHON_PGSQL_VOLUME; do
   if [ -n "${!name-}" ]; then passthrough+=(-e "$name"); fi
 done
 
-exec docker run --rm -i \
-  --network none \
-  --read-only --tmpfs /tmp \
-  --security-opt no-new-privileges \
-  ${user_args[@]+"${user_args[@]}"} \
-  --mount "type=bind,source=$socket,target=/var/run/docker.sock" \
-  --mount "type=bind,source=$skill_dir,target=/skill,readonly" \
-  --mount "type=bind,source=$archon_home,target=/archon-home" \
-  ${mounts[@]+"${mounts[@]}"} \
-  -e ARCHON_PGSQL_ARCHON_VERSION -e ARCHON_PGSQL_SHELL_DATABASE_URL -e ARCHON_PGSQL_SHELL_BETTER_AUTH \
-  -e ARCHON_PGSQL_HOST_HOME -e ARCHON_PGSQL_PROJECT_ENVS \
-  ${passthrough[@]+"${passthrough[@]}"} \
-  -e BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 \
-  -w /skill \
-  "$BUN_IMAGE" bun /skill/src/cli.ts "$@"
+# Runs the skill's CLI in the pinned Bun image. $1 is the container's network: none, or the
+# PostgreSQL container's network for commands that talk to the database.
+run_cli() {
+  local network=$1
+  shift
+  docker run --rm -i \
+    --network "$network" \
+    --read-only --tmpfs /tmp \
+    --security-opt no-new-privileges \
+    ${user_args[@]+"${user_args[@]}"} \
+    --mount "type=bind,source=$socket,target=/var/run/docker.sock" \
+    --mount "type=bind,source=$skill_dir,target=/skill,readonly" \
+    --mount "type=bind,source=$archon_home,target=/archon-home" \
+    ${mounts[@]+"${mounts[@]}"} \
+    -e ARCHON_PGSQL_ARCHON_VERSION -e ARCHON_PGSQL_ARCHON_COMMIT -e ARCHON_PGSQL_SHELL_DATABASE_URL \
+    -e ARCHON_PGSQL_SHELL_BETTER_AUTH -e ARCHON_PGSQL_HOST_HOME -e ARCHON_PGSQL_PROJECT_ENVS \
+    ${passthrough[@]+"${passthrough[@]}"} \
+    -e BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 \
+    -w /skill \
+    "$BUN_IMAGE" bun /skill/src/cli.ts "$@"
+}
+
+if [ "${1-}" != rehearse ]; then
+  run_cli none "$@"
+  exit $?
+fi
+
+# The Rehearsal runs in three steps, because only the host can run Archon: the CLI takes the
+# Snapshot and creates the throwaway database, the installed Archon builds its own schema there,
+# then the CLI copies the rows, checks them and drops the database.
+shift
+container=${ARCHON_PGSQL_CONTAINER:-archon-postgres}
+if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" != true ]; then
+  echo "refused: The skill's PostgreSQL container \"$container\" is not running. Run preflight first." >&2
+  exit 1
+fi
+handoff=$(run_cli "container:$container" rehearse-begin "$@") || exit $?
+attempt=${handoff%%$'\t'*}
+url=${handoff#*$'\t'}
+case $attempt in
+  rehearsal-[0-9]*Z) ;;
+  *)
+    echo 'archon-pgsql: rehearse-begin returned no attempt name.' >&2
+    exit 1
+    ;;
+esac
+
+attempt_dir=$archon_home/archon-pgsql/attempts/$attempt
+# A scratch Archon home and working folder, so that no env file Archon reads can replace the
+# throwaway database's DATABASE_URL.
+schema_home=$attempt_dir/archon-home
+mkdir -p "$schema_home"
+archon_code=0
+if command -v "$archon_bin" >/dev/null 2>&1; then
+  echo 'Archon is building its schema in the throwaway database.' >&2
+  (cd "$schema_home" && ARCHON_HOME="$schema_home" DATABASE_URL="$url" ARCHON_TELEMETRY_DISABLED=1 \
+    "$archon_bin" project list) >"$attempt_dir/archon-schema.log" 2>&1 || archon_code=$?
+else
+  echo "Archon ($archon_bin) is not on PATH." >"$attempt_dir/archon-schema.log"
+  archon_code=127
+fi
+unset url handoff
+
+run_cli "container:$container" rehearse-finish "$attempt" "$archon_code"

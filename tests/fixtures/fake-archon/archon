@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# The test stand-in for `archon` on Linux and macOS; see fake-archon.ts.
+set -euo pipefail
+exec bun "$(dirname -- "${BASH_SOURCE[0]}")/fake-archon.ts" "$@"

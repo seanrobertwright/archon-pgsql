@@ -15,6 +15,8 @@ export interface HostFacts {
   betterAuthSources: string[];
   /** The first line `archon version` printed, or empty when Archon could not be run. */
   archonVersionLine: string;
+  /** The commit `archon version` printed on its `Git commit:` line, or empty. */
+  archonCommit: string;
   /** Registered projects' `.archon/.env` files: host path, and where each is mounted here. */
   projectEnvFiles: { hostPath: string; mountedPath: string }[];
   containerName: string;
@@ -62,6 +64,7 @@ export function readHostFacts(env: NodeJS.ProcessEnv): HostFacts {
     userDatabaseUrl: optional(env, 'ARCHON_PGSQL_USER_DATABASE_URL'),
     betterAuthSources,
     archonVersionLine: (env.ARCHON_PGSQL_ARCHON_VERSION ?? '').trim(),
+    archonCommit: (env.ARCHON_PGSQL_ARCHON_COMMIT ?? '').trim(),
     projectEnvFiles,
     containerName: dockerName(env, 'ARCHON_PGSQL_CONTAINER', 'archon-postgres'),
     volumeName: dockerName(env, 'ARCHON_PGSQL_VOLUME', 'archon-pgdata'),
