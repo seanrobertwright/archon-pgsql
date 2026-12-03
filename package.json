@@ -1,0 +1,22 @@
+{
+  "name": "archon-pgsql",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "prepare": "git config core.hooksPath .githooks",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint . --max-warnings 0",
+    "lint:md": "markdownlint-cli2",
+    "check:strings": "bash scripts/check-banned-strings.sh",
+    "check": "bun run typecheck && bun run lint && bun run lint:md && bun run check:strings",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/bun": "^1.4.5",
+    "eslint": "^10.16.0",
+    "markdownlint-cli2": "^0.24.2",
+    "typescript": "^6",
+    "typescript-eslint": "^8.74.0"
+  }
+}

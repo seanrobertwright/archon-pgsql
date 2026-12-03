@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Installed by `bun install` (the prepare script sets core.hooksPath to .githooks).
+set -euo pipefail
+exec bash "$(git rev-parse --show-toplevel)/scripts/check-banned-strings.sh"
