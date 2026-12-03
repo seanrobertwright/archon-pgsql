@@ -250,7 +250,10 @@ async function ensureContainer(facts: HostFacts, paths: StatePaths, out: Output)
   }
 
   await waitReady(id, credentials.user);
+  // Keep what other commands recorded, such as the last passed Rehearsal.
+  const previous = await readState(paths);
   await writeState(paths, {
+    ...previous,
     container: facts.containerName,
     volume: facts.volumeName,
     image: POSTGRES_IMAGE,

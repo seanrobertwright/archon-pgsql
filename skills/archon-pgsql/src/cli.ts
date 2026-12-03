@@ -6,9 +6,12 @@ const USAGE = `Usage: archon-pgsql <command>
 
 Commands:
   preflight            Check this Archon installation and bring up the skill's PostgreSQL container
-  rehearse [--replace] Copy a Snapshot of the live SQLite database into a throwaway PostgreSQL
-                       database built by the installed Archon, and compare row counts.
-                       --replace drops a leftover archon_rehearsal database first`;
+  rehearse [--replace] [--retry]
+                       Copy a Snapshot of the live SQLite database into a throwaway PostgreSQL
+                       database built by the installed Archon, and verify it: row counts and
+                       content checksums.
+                       --replace drops a leftover archon_rehearsal database first
+                       --retry runs the next Attempt of the newest failed Rehearsal, on its Snapshot`;
 
 /** Writes results to stdout, or to stderr when stdout carries data for the entry point. */
 function output(infoToStderr: boolean): Output {
@@ -45,10 +48,14 @@ async function main(args: string[]): Promise<number> {
       return usageError('run rehearse through bin/archon-pgsql, which runs Archon on the host between its steps.');
     case 'rehearse-begin': {
       // Internal: the entry point's first Rehearsal step. Its stdout is one line for the entry point.
-      if (rest.length > 1 || (rest.length === 1 && rest[0] !== '--replace')) {
-        return usageError('rehearse takes no arguments other than --replace.');
+      const flags = new Set(rest);
+      if (flags.size !== rest.length || rest.some((arg) => arg !== '--replace' && arg !== '--retry')) {
+        return usageError('rehearse takes no arguments other than --replace and --retry.');
       }
-      const handoff = await rehearseBegin(readHostFacts(process.env), output(true), rest[0] === '--replace');
+      const handoff = await rehearseBegin(readHostFacts(process.env), output(true), {
+        replace: flags.has('--replace'),
+        retry: flags.has('--retry'),
+      });
       if (!handoff) return 1;
       process.stdout.write(`${handoff.attempt}\t${handoff.url}\n`);
       return 0;
