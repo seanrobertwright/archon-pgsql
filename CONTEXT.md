@@ -56,6 +56,10 @@ _Avoid_: validation, test
 The markdown file for one Migration that collects, for every failed Attempt, what failed, a root-cause analysis and the recommended fixes. Each new failure is appended to it.
 _Avoid_: RCA file, failure log
 
+**Failure signature**:
+A short text naming which Verification checks failed in which tables (and, for checksums, which columns). Two Attempts that fail the same way have the same signature, which ends the retries.
+_Avoid_: error code, fingerprint
+
 **Restart plan**:
 The user-approved record of every process that keeps Archon running on this installation, and how to stop, start and confirm each. Quiesce, Switch and Revert all follow it.
 _Avoid_: service config, stop script

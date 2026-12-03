@@ -7,12 +7,23 @@ export interface Credentials {
   password: string;
 }
 
-/** What the skill records about the container it manages. */
+/** The last Rehearsal that passed, and the code and Archon it passed with. */
+export interface PassedRehearsal {
+  folder: string;
+  attempt: number;
+  passedAt: string;
+  skillVersion: string;
+  archonVersion: string;
+  archonCommit: string;
+}
+
+/** What the skill records about the container it manages, and the last passed Rehearsal. */
 export interface SkillState {
   container: string;
   volume: string;
   image: string;
   port: number;
+  lastPassedRehearsal?: PassedRehearsal;
 }
 
 export interface StatePaths {
@@ -65,7 +76,30 @@ export async function readState(paths: StatePaths): Promise<SkillState | null> {
   ) {
     throw new Error(`${paths.state} is not a state file this skill wrote.`);
   }
-  return { container: raw.container, volume: raw.volume, image: raw.image, port: raw.port };
+  const state: SkillState = { container: raw.container, volume: raw.volume, image: raw.image, port: raw.port };
+  if (raw.lastPassedRehearsal !== undefined) {
+    const passed = parsePassedRehearsal(raw.lastPassedRehearsal);
+    if (!passed) throw new Error(`${paths.state} has a lastPassedRehearsal this skill did not write.`);
+    state.lastPassedRehearsal = passed;
+  }
+  return state;
+}
+
+function parsePassedRehearsal(raw: unknown): PassedRehearsal | undefined {
+  if (!isRecord(raw)) return undefined;
+  const { folder, attempt, passedAt, skillVersion, archonVersion, archonCommit } = raw;
+  if (
+    typeof folder !== 'string' ||
+    typeof attempt !== 'number' ||
+    !Number.isInteger(attempt) ||
+    typeof passedAt !== 'string' ||
+    typeof skillVersion !== 'string' ||
+    typeof archonVersion !== 'string' ||
+    typeof archonCommit !== 'string'
+  ) {
+    return undefined;
+  }
+  return { folder, attempt, passedAt, skillVersion, archonVersion, archonCommit };
 }
 
 /**

@@ -50,7 +50,7 @@ export async function dropDatabase(admin: SQL, name: string): Promise<void> {
   await admin.unsafe(`DROP DATABASE IF EXISTS ${quoteIdent(name)}`);
 }
 
-/** Every base table in the `public` schema, with its columns. */
+/** Every base table in the `public` schema, with its columns and primary key. */
 export async function readTargetSchema(sql: SQL): Promise<TargetTable[]> {
   const rows: {
     table_name: string;
@@ -70,7 +70,7 @@ export async function readTargetSchema(sql: SQL): Promise<TargetTable[]> {
   for (const row of rows) {
     let table = tables.get(row.table_name);
     if (!table) {
-      table = { name: row.table_name, columns: [] };
+      table = { name: row.table_name, columns: [], primaryKey: [] };
       tables.set(row.table_name, table);
     }
     table.columns.push({
@@ -80,6 +80,15 @@ export async function readTargetSchema(sql: SQL): Promise<TargetTable[]> {
       hasDefault: row.column_default !== null || row.is_identity === 'YES' || row.is_generated === 'ALWAYS',
     });
   }
+  const keys: { table_name: string; column_name: string }[] = await sql`
+    SELECT t.relname AS table_name, a.attname AS column_name
+      FROM pg_index i
+      JOIN pg_class t ON t.oid = i.indrelid
+      CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+      JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+     WHERE i.indisprimary AND t.relnamespace = 'public'::regnamespace
+     ORDER BY t.relname, k.ord`;
+  for (const key of keys) tables.get(key.table_name)?.primaryKey.push(key.column_name);
   return [...tables.values()];
 }
 

@@ -4,20 +4,24 @@
  * (ADR-0002); this container cannot run the host's Archon.
  *
  * 1. `rehearse-begin`: checks the skill's container, creates the throwaway `archon_rehearsal`
- *    database, takes the Snapshot into a new attempt folder, and hands the host the attempt name
- *    and the database URL.
+ *    database, takes the Snapshot into a new attempt folder (or, with `--retry`, reuses the newest
+ *    one for its next Attempt), and hands the host the attempt name and the database URL.
  * 2. `rehearse-finish`: reads both live schemas, writes a Mismatch report or copies every row,
- *    resets the sequences, compares row counts, records the durations, and drops the database.
+ *    runs Verification (row counts and content checksums), appends any failure to the
+ *    Verification report, resets the sequences, records the durations and, on a pass, the skill
+ *    and Archon versions in the state file, and drops the database.
  */
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hostPath, type HostFacts } from './config';
 import * as docker from './docker';
 import { planCopy, renderMismatchReport } from './plan';
 import { MANAGED_LABEL, type Output } from './preflight';
+import { appendSection, failureSignature, renderSection, VERIFICATION_REPORT, type VerificationFailure } from './report';
+import { skillVersion } from './skill-version';
 import { takeSnapshot } from './snapshot';
 import { countSourceRows, openSnapshot, readSourceSchema } from './source';
-import { readCredentials, readState, statePaths } from './state';
+import { readCredentials, readState, statePaths, writeState, type SkillState } from './state';
 import {
   archonBuiltSchema,
   connect,
@@ -32,11 +36,14 @@ import {
   type PgLogin,
 } from './target';
 import { utcNowIso, utcStamp } from './timestamps';
+import { compareChecksums, type TableChecksum } from './verify';
 
 export const REHEARSAL_DATABASE = 'archon_rehearsal';
 /** The database preflight creates; the skill connects to it to create and drop its own. */
 const ADMIN_DATABASE = 'archon';
 const ATTEMPT_NAME = /^rehearsal-\d{8}T\d{9}Z$/;
+/** Attempts one Rehearsal may take; after that, start a new Rehearsal with a new Snapshot. */
+export const MAX_ATTEMPTS = 3;
 
 /** What `rehearse-begin` hands the host: the attempt folder's name and the URL Archon should use. */
 export interface Handoff {
@@ -52,6 +59,7 @@ interface Context {
   login: PgLogin;
   /** The login from the host, through the published port. */
   hostLogin: PgLogin;
+  state: SkillState;
 }
 
 export interface TableCount {
@@ -60,12 +68,22 @@ export interface TableCount {
   target: number;
 }
 
+/**
+ * The attempt folder's `rehearsal.json`. The Snapshot fields describe the whole Rehearsal; the
+ * rest describe its latest Attempt. Earlier failed Attempts are in the Verification report.
+ */
 export interface RehearsalRecord {
   kind: 'rehearsal';
   startedAt: string;
   finishedAt?: string;
+  /** The latest Attempt's number, from 1. */
+  attempt: number;
+  attemptStartedAt: string;
+  /** Each Attempt's failure signature, in order; null for one that passed or failed before Verification. */
+  signatures: (string | null)[];
   archonVersion: string;
   archonCommit: string;
+  skillVersion?: string;
   database: string;
   outcome: 'running' | 'passed' | 'failed' | 'mismatch';
   failure?: string;
@@ -74,6 +92,7 @@ export interface RehearsalRecord {
   /** Known-drift SQLite columns left out of the copy. */
   skipped?: { table: string; column: string; rows: number; reason: string }[];
   tables?: TableCount[];
+  checksums?: TableChecksum[];
 }
 
 function attemptsDir(facts: HostFacts): string {
@@ -113,16 +132,81 @@ async function context(facts: HostFacts, out: Output): Promise<Context | null> {
     out,
     login: { ...base, host: '127.0.0.1', port: 5432 },
     hostLogin: { ...base, host: '127.0.0.1', port: state.port },
+    state,
   };
+}
+
+async function readRecord(facts: HostFacts, attempt: string): Promise<RehearsalRecord> {
+  const raw = (await Bun.file(recordPath(facts, attempt)).json()) as Partial<RehearsalRecord>;
+  if (raw.kind !== 'rehearsal' || typeof raw.outcome !== 'string') {
+    throw new Error(`${hostPath(facts, 'archon-pgsql', 'attempts', attempt, 'rehearsal.json')} is not a Rehearsal record.`);
+  }
+  // Records written before Attempts were numbered describe a single Attempt.
+  return { ...raw, attempt: raw.attempt ?? 1, attemptStartedAt: raw.attemptStartedAt ?? raw.startedAt, signatures: raw.signatures ?? [null] } as RehearsalRecord;
+}
+
+/** The newest Rehearsal's folder name, or undefined when there is none. */
+async function newestRehearsal(facts: HostFacts): Promise<string | undefined> {
+  const names = await readdir(attemptsDir(facts)).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [] as string[];
+    throw error;
+  });
+  return names.filter((name) => ATTEMPT_NAME.test(name)).sort().at(-1);
+}
+
+/**
+ * Why the newest Rehearsal cannot take another Attempt, or its folder and record when it can.
+ */
+async function retryTarget(facts: HostFacts): Promise<{ attempt: string; record: RehearsalRecord } | string> {
+  const attempt = await newestRehearsal(facts);
+  if (attempt === undefined) return 'There is no Rehearsal to retry. Run rehearse without --retry.';
+  const record = await readRecord(facts, attempt);
+  const where = hostPath(facts, 'archon-pgsql', 'attempts', attempt);
+  if (record.outcome === 'running') {
+    return `The newest Rehearsal (${where}) is still running or was interrupted. Run rehearse without --retry.`;
+  }
+  if (record.outcome === 'passed') {
+    return `The newest Rehearsal (${where}) passed. Run rehearse without --retry for a new one.`;
+  }
+  const [previous, last] = record.signatures.slice(-2);
+  if (typeof last === 'string' && last === previous) {
+    return (
+      `Attempts ${String(record.attempt - 1)} and ${String(record.attempt)} of ${where} failed the same way ` +
+      `(signature ${last}). Stop retrying; see ${VERIFICATION_REPORT} in that folder.`
+    );
+  }
+  if (record.attempt >= MAX_ATTEMPTS) {
+    return `${where} has had ${String(record.attempt)} Attempts, the most one Rehearsal may take. See ${VERIFICATION_REPORT} in that folder.`;
+  }
+  if (!(await Bun.file(join(attemptsDir(facts), attempt, 'snapshot', 'archon.db')).exists())) {
+    return `The Snapshot of ${where} is gone, so it cannot be retried. Run rehearse without --retry.`;
+  }
+  return { attempt, record };
+}
+
+export interface BeginOptions {
+  /** Drop a leftover throwaway database first. */
+  replace: boolean;
+  /** Run the next Attempt of the newest Rehearsal, on its Snapshot, instead of a new Rehearsal. */
+  retry: boolean;
 }
 
 /**
  * The first half. Returns the handoff, or null after reporting why it stopped. On failure after
  * the database was created, the database is dropped again.
  */
-export async function rehearseBegin(facts: HostFacts, out: Output, replace: boolean): Promise<Handoff | null> {
+export async function rehearseBegin(facts: HostFacts, out: Output, options: BeginOptions): Promise<Handoff | null> {
   const ctx = await context(facts, out);
   if (!ctx) return null;
+  let retry: { attempt: string; record: RehearsalRecord } | undefined;
+  if (options.retry) {
+    const found = await retryTarget(facts);
+    if (typeof found === 'string') {
+      out.refuse(found);
+      return null;
+    }
+    retry = found;
+  }
   const liveDb = join(facts.archonHome, 'archon.db');
   if (!(await Bun.file(liveDb).exists())) {
     out.refuse(`${hostPath(facts, 'archon.db')} does not exist, so there is no SQLite database to rehearse with.`);
@@ -132,7 +216,7 @@ export async function rehearseBegin(facts: HostFacts, out: Output, replace: bool
   const admin = connect(ctx.login, ADMIN_DATABASE);
   try {
     if (await databaseExists(admin, REHEARSAL_DATABASE)) {
-      if (!replace) {
+      if (!options.replace) {
         out.refuse(
           `A database named ${REHEARSAL_DATABASE} already exists: another Rehearsal is running, or one was ` +
             'interrupted. If none is running, run rehearse again with --replace to drop it first.',
@@ -147,6 +231,35 @@ export async function rehearseBegin(facts: HostFacts, out: Output, replace: bool
     await createDatabase(admin, REHEARSAL_DATABASE);
 
     try {
+      if (retry) {
+        // Check again now that this run holds the throwaway database: another --retry may have run
+        // a whole Attempt since the check above.
+        const again = await retryTarget(facts);
+        if (typeof again === 'string' || again.attempt !== retry.attempt || again.record.attempt !== retry.record.attempt) {
+          await dropDatabase(admin, REHEARSAL_DATABASE);
+          out.refuse(typeof again === 'string' ? again : 'Another Rehearsal Attempt ran meanwhile. Run rehearse --retry again.');
+          return null;
+        }
+        const { attempt, record } = again;
+        const next: RehearsalRecord = {
+          kind: 'rehearsal',
+          startedAt: record.startedAt,
+          attempt: record.attempt + 1,
+          attemptStartedAt: utcNowIso(),
+          signatures: [...record.signatures, null],
+          archonVersion: facts.archonVersionLine,
+          archonCommit: facts.archonCommit,
+          database: REHEARSAL_DATABASE,
+          outcome: 'running',
+          durations: { snapshotMs: record.durations.snapshotMs },
+          snapshotCopies: record.snapshotCopies,
+        };
+        await writeRecord(facts, attempt, next);
+        out.info(
+          `Attempt ${String(next.attempt)} of ${hostPath(facts, 'archon-pgsql', 'attempts', attempt)}, on its Snapshot.`,
+        );
+        return { attempt, url: databaseUrl(ctx.hostLogin, REHEARSAL_DATABASE) };
+      }
       const attempt = `rehearsal-${utcStamp()}`;
       const dir = join(attemptsDir(facts), attempt);
       await mkdir(attemptsDir(facts), { recursive: true, mode: 0o700 });
@@ -158,9 +271,13 @@ export async function rehearseBegin(facts: HostFacts, out: Output, replace: bool
       const started = performance.now();
       const snapshot = await takeSnapshot(liveDb, join(dir, 'snapshot'));
       const snapshotMs = Math.round(performance.now() - started);
+      const startedAt = utcNowIso();
       await writeRecord(facts, attempt, {
         kind: 'rehearsal',
-        startedAt: utcNowIso(),
+        startedAt,
+        attempt: 1,
+        attemptStartedAt: startedAt,
+        signatures: [null],
         archonVersion: facts.archonVersionLine,
         archonCommit: facts.archonCommit,
         database: REHEARSAL_DATABASE,
@@ -201,7 +318,7 @@ export function parseExitCode(value: string | undefined): number {
 
 /**
  * The second half. Drops the throwaway database before returning, unless the skill's container
- * cannot be reached at all. Returns the exit code: 0 when every row count matches, 1 otherwise.
+ * cannot be reached at all. Returns the exit code: 0 when Verification passes, 1 otherwise.
  */
 export async function rehearseFinish(facts: HostFacts, out: Output, attempt: string, archonExit: number): Promise<number> {
   const ctx = await context(facts, out);
@@ -209,7 +326,7 @@ export async function rehearseFinish(facts: HostFacts, out: Output, attempt: str
   const admin = connect(ctx.login, ADMIN_DATABASE);
   let record: RehearsalRecord | undefined;
   try {
-    record = (await Bun.file(recordPath(facts, attempt)).json()) as RehearsalRecord;
+    record = await readRecord(facts, attempt);
     const code = await finish(ctx, attempt, record, archonExit);
     record.finishedAt = utcNowIso();
     await writeRecord(facts, attempt, record);
@@ -279,37 +396,101 @@ async function finish(ctx: Context, attempt: string, record: RehearsalRecord, ar
     }
 
     out.info(`Copying ${String(plan.tables.length)} tables.`);
-    const copyStarted = performance.now();
+    const loadStarted = performance.now();
     for (const table of plan.tables) await loadTable(target, source, table);
-    await resetSequences(target);
-    const copyMs = Math.round(performance.now() - copyStarted);
+    const loadMs = performance.now() - loadStarted;
 
+    // Verification compares the rows as copied, before the sequence reset raises the event-sequence
+    // high-water row above the Source's value on purpose.
     const verifyStarted = performance.now();
     const tables: TableCount[] = [];
     for (const table of plan.tables) {
       tables.push({ table: table.table, source: countSourceRows(source, table.table), target: await countTargetRows(target, table.table) });
     }
+    const checks = await compareChecksums(source, target, plan.tables);
     const verifyMs = Math.round(performance.now() - verifyStarted);
-    record.durations = { ...record.durations, copyMs, verifyMs };
     record.tables = tables;
+    record.checksums = checks.checksums;
+    record.skillVersion = await skillVersion();
 
-    const wrong = tables.filter((t) => t.source !== t.target);
-    const total = tables.reduce((sum, t) => sum + t.source, 0);
-    out.info(`Copy took ${seconds(copyMs)}; row counts took ${seconds(verifyMs)}.`);
-    if (wrong.length > 0) {
-      record.outcome = 'failed';
-      record.failure = `Row counts differ in ${String(wrong.length)} table(s).`;
-      for (const t of wrong) {
-        out.refuse(`${t.table}: ${String(t.source)} rows in SQLite, ${String(t.target)} in PostgreSQL.`);
-      }
-      return 1;
+    const failure: VerificationFailure = {
+      counts: tables.filter((t) => t.source !== t.target),
+      checksums: checks.failures,
+    };
+    if (failure.counts.length > 0 || failure.checksums.length > 0) {
+      record.durations = { ...record.durations, copyMs: Math.round(loadMs), verifyMs };
+      return await failVerification(ctx, attempt, record, failure);
     }
+
+    const resetStarted = performance.now();
+    await resetSequences(target);
+    const copyMs = Math.round(loadMs + performance.now() - resetStarted);
+    record.durations = { ...record.durations, copyMs, verifyMs };
+    out.info(`Copy took ${seconds(copyMs)}; Verification took ${seconds(verifyMs)}.`);
+
+    const total = tables.reduce((sum, t) => sum + t.source, 0);
     record.outcome = 'passed';
-    out.info(`Rehearsal passed: ${String(total)} rows in ${String(tables.length)} tables, every row count matches.`);
+    await recordPass(ctx, attempt, record);
+    out.info(
+      `Rehearsal passed on Attempt ${String(record.attempt)}: ${String(total)} rows in ${String(tables.length)} tables, ` +
+        'every row count and checksum matches.',
+    );
     out.info(`Record: ${attemptHost('rehearsal.json')}`);
     return 0;
   } finally {
     source.close();
     await target.close();
   }
+}
+
+/** Records the failure, appends its section to the Verification report and says what to do next. */
+async function failVerification(ctx: Context, attempt: string, record: RehearsalRecord, failure: VerificationFailure): Promise<number> {
+  const { facts, out } = ctx;
+  const signature = failureSignature(failure);
+  record.outcome = 'failed';
+  record.failure = `Verification failed: ${signature}`;
+  record.signatures[record.attempt - 1] = signature;
+  const section = renderSection(failure, {
+    attempt: record.attempt,
+    folder: hostPath(facts, 'archon-pgsql', 'attempts', attempt),
+    archonVersion: facts.archonVersionLine,
+    archonCommit: facts.archonCommit,
+    skillVersion: record.skillVersion ?? 'unknown',
+    writtenAt: utcNowIso(),
+  });
+  await appendSection(join(attemptsDir(facts), attempt, VERIFICATION_REPORT), section);
+  out.info(`Copy took ${seconds(record.durations.copyMs ?? 0)}; Verification took ${seconds(record.durations.verifyMs ?? 0)}.`);
+  for (const t of failure.counts) {
+    out.refuse(`${t.table}: ${String(t.source)} rows in SQLite, ${String(t.target)} in PostgreSQL.`);
+  }
+  for (const t of failure.checksums) {
+    out.refuse(`${t.table}: content checksums differ${t.columns.length > 0 ? ` (columns: ${t.columns.join(', ')})` : ''}.`);
+  }
+  out.refuse(
+    `Verification failed on Attempt ${String(record.attempt)}, signature ${signature}. ` +
+      `Verification report: ${hostPath(facts, 'archon-pgsql', 'attempts', attempt, VERIFICATION_REPORT)}`,
+  );
+  const previous = record.signatures[record.attempt - 2];
+  if (previous === signature) {
+    out.refuse(`Attempt ${String(record.attempt - 1)} failed the same way. Stop retrying this Rehearsal.`);
+  }
+  return 1;
+}
+
+/** Records the skill and Archon versions of a passed Rehearsal in the state file. */
+async function recordPass(ctx: Context, attempt: string, record: RehearsalRecord): Promise<void> {
+  const paths = statePaths(ctx.facts.archonHome);
+  // Read again: preflight may have rewritten the state file since this command started.
+  const state = (await readState(paths)) ?? ctx.state;
+  await writeState(paths, {
+    ...state,
+    lastPassedRehearsal: {
+      folder: attempt,
+      attempt: record.attempt,
+      passedAt: utcNowIso(),
+      skillVersion: record.skillVersion ?? 'unknown',
+      archonVersion: record.archonVersion,
+      archonCommit: record.archonCommit,
+    },
+  });
 }

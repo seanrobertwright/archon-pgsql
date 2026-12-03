@@ -17,6 +17,8 @@ export interface TargetColumn {
 export interface TargetTable {
   name: string;
   columns: TargetColumn[];
+  /** The primary key's columns in key order; empty when the table has none. */
+  primaryKey: string[];
 }
 
 export interface CopyColumn {
@@ -28,6 +30,11 @@ export interface TablePlan {
   /** The table's name on both sides. */
   table: string;
   columns: CopyColumn[];
+  /**
+   * The columns that order the rows for the checksums: the Target's primary key when every one of
+   * its columns is copied, otherwise every copied column.
+   */
+  key: string[];
   sourceRows: number;
 }
 
@@ -76,8 +83,8 @@ export interface CopyPlan {
 
 /**
  * Plans the copy of every Source table into the Target table of the same name. A Source table or
- * column with no Target counterpart (other than a listed known-drift column), a required Target column the Source cannot fill, and a Target
- * column type the skill cannot convert to are Schema mismatches. Target tables with no Source
+ * column with no Target counterpart (other than a listed known-drift column), a required Target
+ * column the Source cannot fill, and a Target column type the skill cannot convert to are Schema mismatches. Target tables with no Source
  * counterpart are left as Archon created them.
  */
 export function planCopy(source: SourceTable[], target: TargetTable[], knownDrift: readonly KnownDrift[] = KNOWN_DRIFT): CopyPlan {
@@ -127,7 +134,12 @@ export function planCopy(source: SourceTable[], target: TargetTable[], knownDrif
         });
       }
     }
-    tables.push({ table: table.name, columns, sourceRows: table.rows });
+    const copied = new Set(columns.map((column) => column.name));
+    const key =
+      into.primaryKey.length > 0 && into.primaryKey.every((name) => copied.has(name))
+        ? into.primaryKey
+        : columns.map((column) => column.name);
+    tables.push({ table: table.name, columns, key, sourceRows: table.rows });
   }
   return { tables, mismatches, skipped };
 }

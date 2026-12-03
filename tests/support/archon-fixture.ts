@@ -19,6 +19,8 @@ const CODEBASE = 'b7e4c1d2-0000-4000-8000-000000000001';
 const CONVERSATION = 'C0FFEE00-1111-4222-8333-444455556666';
 const RUN = 'e1e2e3e4-aaaa-4bbb-8ccc-dddddddddddd';
 const ITEM = 'f0f1f2f3-1234-4567-89ab-cdef01234567';
+/** A stand-in credential, stored in a project env var. No report may ever contain it. */
+export const FIXTURE_SECRET = 'fixture-secret-value-0123456789';
 
 export async function buildArchonFixture(home: string, options: FixtureOptions = {}): Promise<Database> {
   const db = new Database(join(home, 'archon.db'), { create: true, strict: true });
@@ -50,6 +52,10 @@ async function fill(db: Database, options: FixtureOptions): Promise<void> {
     `INSERT INTO remote_agent_codebases (id, name, repository_url, default_cwd, default_branch, kind, commands, created_at, updated_at)
      VALUES ($id, 'demo', '', '/work/demo', NULL, 'repo', $commands, '2026-02-03 04:05:06', '2026-02-03 04:05:06')`,
   ).run({ id: CODEBASE, commands: '{"b":1,"a":[1,2,{"z":null,"y":"ç"}]}' });
+  db.query(
+    `INSERT INTO remote_agent_codebase_env_vars (id, codebase_id, key, value, created_at, updated_at)
+     VALUES ('d00d0000-0000-4000-8000-000000000001', $codebase, 'API_TOKEN', $value, '2026-02-03 04:05:06', '2026-02-03 04:05:06')`,
+  ).run({ codebase: CODEBASE, value: FIXTURE_SECRET });
   db.query(
     `INSERT INTO remote_agent_conversations (id, platform_type, platform_conversation_id, codebase_id, hidden, user_id,
        created_at, updated_at, last_activity_at)

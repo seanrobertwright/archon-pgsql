@@ -7,11 +7,11 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { cp, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildArchonFixture, type FixtureOptions } from './support/archon-fixture';
-import { FAKE_ARCHON, runCli, type Names, type Run } from './support/cli';
+import { buildArchonFixture, FIXTURE_SECRET, type FixtureOptions } from './support/archon-fixture';
+import { FAKE_ARCHON, runCli, SKILL_DIR, type Names, type Run } from './support/cli';
 import { docker } from './support/docker';
 
 const TIMEOUT_MS = 300_000;
@@ -50,8 +50,16 @@ async function liveHashes(): Promise<Record<string, string>> {
   return hashes;
 }
 
-async function rehearse(): Promise<Run> {
-  return runCli(home, names, ['rehearse'], { ARCHON_PGSQL_ARCHON_BIN: FAKE_ARCHON });
+async function rehearse(args: string[] = [], skillDir: string = SKILL_DIR): Promise<Run> {
+  return runCli(home, names, ['rehearse', ...args], { ARCHON_PGSQL_ARCHON_BIN: FAKE_ARCHON }, skillDir);
+}
+
+interface State {
+  lastPassedRehearsal?: { folder: string; attempt: number; skillVersion: string; archonVersion: string; archonCommit: string };
+}
+
+async function readSkillState(): Promise<State> {
+  return (await Bun.file(join(home, 'archon-pgsql', 'state.json')).json()) as State;
 }
 
 async function databases(): Promise<string[]> {
@@ -93,7 +101,15 @@ describe('rehearse', () => {
       expect(counts.remote_agent_workflow_events).toEqual([3, 3]);
       expect(counts.remote_agent_schema_version).toEqual([1, 1]);
       expect(await Bun.file(join(attempt, 'mismatch-report.md')).exists()).toBe(false);
+      expect(await Bun.file(join(attempt, 'verification-report.md')).exists()).toBe(false);
       expect(await databases()).not.toContain('archon_rehearsal');
+
+      const passed = (await readSkillState()).lastPassedRehearsal;
+      expect(passed?.folder).toBe(attempt.split(/[\\/]/).at(-1));
+      expect(passed?.attempt).toBe(1);
+      expect(passed?.skillVersion).toMatch(/^src-[0-9a-f]{16}$/);
+      expect(passed?.archonVersion).toBe('Archon CLI v0.17.1');
+      expect(passed?.archonCommit).toBe('4bc397da7');
     },
     TIMEOUT_MS,
   );
@@ -119,6 +135,75 @@ describe('rehearse', () => {
       expect(record.outcome).toBe('mismatch');
       expect(record.tables).toBeUndefined();
       expect(await databases()).not.toContain('archon_rehearsal');
+    },
+    TIMEOUT_MS,
+  );
+});
+
+describe('rehearse with a corrupted conversion', () => {
+  let corrupted: string;
+
+  beforeAll(async () => {
+    // A copy of the skill whose conversion writes every boolean inverted: row counts still match.
+    corrupted = await mkdtemp(join(tmpdir(), 'apg-skill-'));
+    await cp(SKILL_DIR, corrupted, { recursive: true });
+    const convert = join(corrupted, 'src', 'convert.ts');
+    const code = await Bun.file(convert).text();
+    const broken = code.replace('text = String(toBoolean(value));', 'text = String(!toBoolean(value));');
+    if (broken === code) throw new Error('the boolean conversion was not found in convert.ts');
+    await Bun.write(convert, broken);
+  });
+
+  afterAll(async () => {
+    await rm(corrupted, { recursive: true, force: true });
+  });
+
+  test(
+    'fails Verification on the checksum, names the table, appends each failed Attempt and stops on a repeated signature',
+    async () => {
+      await freshFixture();
+      const stateBefore = await readSkillState();
+      const before = await liveHashes();
+
+      const first = await rehearse([], corrupted);
+      expect(first.code).not.toBe(0);
+      expect(first.stderr).toContain('remote_agent_conversations');
+      expect(first.stderr).toContain('verification-report.md');
+      expect(await liveHashes()).toEqual(before);
+      const attempt = await newestAttempt();
+      const record = (await Bun.file(join(attempt, 'rehearsal.json')).json()) as {
+        outcome: string;
+        attempt: number;
+        signatures: (string | null)[];
+        tables: { source: number; target: number }[];
+      };
+      expect(record.outcome).toBe('failed');
+      expect(record.attempt).toBe(1);
+      for (const t of record.tables) expect(t.target).toBe(t.source);
+      expect(record.signatures[0]).toContain('checksum:remote_agent_conversations[hidden]');
+      const reportPath = join(attempt, 'verification-report.md');
+      let report = await Bun.file(reportPath).text();
+      expect(report).toContain('## Attempt 1: Verification failed');
+      expect(report).toContain('| remote_agent_conversations | checksum |');
+      expect(report).toContain(`Failure signature: \`${String(record.signatures[0])}\``);
+      expect(report).not.toContain(FIXTURE_SECRET);
+
+      // The agent adds its analysis; the next Attempt must not write over it.
+      await Bun.write(reportPath, `${report}\nRoot cause: booleans are inverted.\n`);
+      const second = await rehearse(['--retry'], corrupted);
+      expect(second.code).not.toBe(0);
+      expect(second.stderr).toContain('failed the same way');
+      expect(await newestAttempt()).toBe(attempt);
+      report = await Bun.file(reportPath).text();
+      expect(report.indexOf('Root cause: booleans are inverted.')).toBeGreaterThan(report.indexOf('## Attempt 1:'));
+      expect(report.indexOf('## Attempt 2: Verification failed')).toBeGreaterThan(report.indexOf('Root cause'));
+
+      const third = await rehearse(['--retry'], corrupted);
+      expect(third.code).not.toBe(0);
+      expect(third.stderr).toMatch(/refused: Attempts 1 and 2 .* failed the same way/);
+      expect(await databases()).not.toContain('archon_rehearsal');
+      expect(await readSkillState()).toEqual(stateBefore);
+      expect(await liveHashes()).toEqual(before);
     },
     TIMEOUT_MS,
   );

@@ -2,7 +2,8 @@
 import { join } from 'node:path';
 
 export const isWindows = process.platform === 'win32';
-const binDir = join(import.meta.dir, '..', '..', 'skills', 'archon-pgsql', 'bin');
+/** The skill folder in this repository. */
+export const SKILL_DIR = join(import.meta.dir, '..', '..', 'skills', 'archon-pgsql');
 
 export interface Run {
   code: number;
@@ -29,7 +30,15 @@ function baseEnv(): Record<string, string> {
   return env;
 }
 
-export async function runCli(home: string, names: Names, args: string[], extra: Record<string, string> = {}): Promise<Run> {
+/** Runs the entry point of the skill in `skillDir`, by default this repository's. */
+export async function runCli(
+  home: string,
+  names: Names,
+  args: string[],
+  extra: Record<string, string> = {},
+  skillDir: string = SKILL_DIR,
+): Promise<Run> {
+  const binDir = join(skillDir, 'bin');
   const cmd = isWindows
     ? ['pwsh', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(binDir, 'archon-pgsql.ps1'), ...args]
     : ['bash', join(binDir, 'archon-pgsql'), ...args];
