@@ -12,6 +12,10 @@
  * time and the WAL's header are the same after the copy as before it. A torn final frame in the
  * WAL copy fails its checksum, and SQLite discards it when it opens the copy. The `-shm` file is
  * not copied, so SQLite rebuilds the WAL index from the copied WAL.
+ *
+ * A Migration takes its Snapshot after Archon is stopped (`takeStoppedSnapshot`): the database,
+ * `-wal` and `-shm` files are copied as a set, and the copy is refused if any of them changed
+ * while it was taken.
  */
 import { Database } from 'bun:sqlite';
 import { copyFile, mkdir, open, stat } from 'node:fs/promises';
@@ -98,6 +102,40 @@ export async function takeSnapshot(liveDb: string, dir: string): Promise<Snapsho
     `Archon checkpointed its database during each of ${String(MAX_COPIES)} copies, so no consistent Snapshot ` +
       'could be taken. Try again when Archon is less busy.',
   );
+}
+
+export interface StoppedSnapshotResult extends SnapshotResult {
+  /** The names of the live files copied: the database, and its `-wal` and `-shm` when present. */
+  files: string[];
+}
+
+/**
+ * The Migration's Snapshot, taken after Archon is stopped: copies `liveDb` and its `-wal` and
+ * `-shm` files, whichever exist, as a set into `dir`, then opens only the copy, checkpoints it
+ * into a single file and checks its integrity. Throws when any live file changed while it was
+ * copied, because then Archon is not stopped. The live files are only ever read.
+ */
+export async function takeStoppedSnapshot(liveDb: string, dir: string): Promise<StoppedSnapshotResult> {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const copyDb = join(dir, 'archon.db');
+  const sets = ['', '-wal', '-shm'].map((suffix) => ({ live: `${liveDb}${suffix}`, copy: `${copyDb}${suffix}`, suffix }));
+  const before = await Promise.all(sets.map((f) => mark(f.live, 0)));
+  if (before[0] === null) throw new Error(`${liveDb} does not exist.`);
+  const files: string[] = [];
+  for (const [i, f] of sets.entries()) {
+    if (before[i] === null) continue;
+    await copyFile(f.live, f.copy);
+    files.push(`archon.db${f.suffix}`);
+  }
+  const after = await Promise.all(sets.map((f) => mark(f.live, 0)));
+  if (!sets.every((_, i) => same(before[i] ?? null, after[i] ?? null, true))) {
+    throw new Error(
+      `${liveDb} or its -wal or -shm file changed while the Snapshot was copied, so Archon is still running. ` +
+        'Stop every Archon process by the Restart plan, then try again.',
+    );
+  }
+  finishCopy(copyDb);
+  return { path: copyDb, copies: 1, files };
 }
 
 /** Folds the copied WAL into the copied database and checks the result. */

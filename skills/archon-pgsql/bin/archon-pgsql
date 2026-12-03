@@ -99,8 +99,83 @@ container_running() {
   [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ]
 }
 
+# Enough for every run an installation holds; `archon workflow runs` lists 20 by default.
+RUN_LIMIT=1000000
+
+# Archon lists workflow runs only from inside a git repository, even with --all. The skill runs
+# Archon's read commands from this empty repository, which has no env file Archon could load.
+archon_cwd() {
+  local dir=$archon_home/archon-pgsql/archon-cwd
+  if [ ! -d "$dir/.git" ]; then
+    mkdir -p "$dir"
+    git init -q "$dir" >/dev/null 2>&1 || true
+  fi
+  printf '%s' "$dir"
+}
+
+# Runs the installed Archon on the host from archon_cwd: $1 the scratch Archon home, $2 the
+# DATABASE_URL (empty to leave it unset, so Archon opens archon.db in that home), $3 the file for
+# its stdout, then Archon's arguments. Its stderr is appended to archon.log in that home. Prints
+# Archon's exit code.
+run_archon() {
+  local home=$1 url=$2 out=$3 code=0 cwd
+  shift 3
+  cwd=$(archon_cwd)
+  if ! command -v "$archon_bin" >/dev/null 2>&1; then
+    echo "Archon ($archon_bin) is not on PATH." >>"$home/archon.log"
+    echo 127
+    return
+  fi
+  if [ -n "$url" ]; then
+    (cd "$cwd" && ARCHON_HOME="$home" DATABASE_URL="$url" ARCHON_TELEMETRY_DISABLED=1 "$archon_bin" "$@") \
+      >"$out" 2>>"$home/archon.log" || code=$?
+  else
+    (cd "$cwd" && unset DATABASE_URL && ARCHON_HOME="$home" ARCHON_TELEMETRY_DISABLED=1 "$archon_bin" "$@") \
+      >"$out" 2>>"$home/archon.log" || code=$?
+  fi
+  echo "$code"
+}
+
+# Refuses unless Archon's server is gone: the pid in the Archon home's server.json no longer runs,
+# and the server's port (from server.json, else Archon's default 3090) takes no connections.
+archon_stopped() {
+  local server_json=$archon_home/server.json pid='' port=3090 value stopped=0
+  if [ -f "$server_json" ]; then
+    pid=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$server_json" | head -n 1)
+    value=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$server_json" | head -n 1)
+    if [ -n "$value" ] && [ "$value" -ge 1 ] && [ "$value" -le 65535 ]; then port=$value; fi
+  fi
+  if [ -n "$pid" ] && ps -p "$pid" >/dev/null 2>&1; then
+    echo "refused: Process $pid, which $server_json names as Archon's server, is still running. Stop Archon by the Restart plan first." >&2
+    stopped=1
+  fi
+  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+    echo "refused: Port $port on 127.0.0.1, Archon's server port, still takes connections. Stop Archon by the Restart plan first." >&2
+    stopped=1
+  fi
+  return $stopped
+}
+
 case ${1-} in
-  rehearse) ;;
+  rehearse | migrate) ;;
+  quiesce-check)
+    # Archon is still running: its own run list says whether any workflow run is running.
+    shift
+    if [ $# -gt 0 ]; then
+      echo 'archon-pgsql: quiesce-check takes no arguments.' >&2
+      exit 2
+    fi
+    runs_code=0
+    runs_json=''
+    if command -v "$archon_bin" >/dev/null 2>&1; then
+      runs_json=$(cd "$(archon_cwd)" && "$archon_bin" workflow runs --all --json --status running --limit "$RUN_LIMIT" 2>/dev/null) ||
+        runs_code=$?
+    else
+      runs_code=127
+    fi
+    printf '%s\n' "$runs_json" | run_cli none quiesce-check-run "$runs_code"
+    exit $?
+    ;;
   switch | revert)
     # These reach the database through the PostgreSQL container's network when it is running.
     # Revert works without it; switch then refuses.
@@ -115,21 +190,30 @@ case ${1-} in
     ;;
 esac
 
-# The Rehearsal runs in three steps, because only the host can run Archon: the CLI takes the
-# Snapshot and creates the throwaway database, the installed Archon builds its own schema there,
-# then the CLI copies the rows, checks them and drops the database.
+command=$1
 shift
 if ! container_running; then
   echo "refused: The skill's PostgreSQL container \"$container\" is not running. Run preflight first." >&2
   exit 1
 fi
-handoff=$(run_cli "container:$container" rehearse-begin "$@") || exit $?
+if [ "$command" = migrate ]; then
+  archon_stopped || exit 1
+  # The Migration runs in steps around the installed Archon: the CLI takes the Snapshot and
+  # creates the Attempt's database, Archon builds its schema there, the CLI copies and checks the
+  # rows, Archon reports its runs and health from both sides, and the CLI compares them.
+  handoff=$(run_cli "container:$container" migrate-begin "$@") || exit $?
+else
+  # The Rehearsal runs in three steps: the CLI takes the Snapshot and creates the throwaway
+  # database, the installed Archon builds its own schema there, then the CLI copies the rows,
+  # checks them and drops the database.
+  handoff=$(run_cli "container:$container" rehearse-begin "$@") || exit $?
+fi
 attempt=${handoff%%$'\t'*}
 url=${handoff#*$'\t'}
 case $attempt in
-  rehearsal-[0-9]*Z) ;;
+  rehearsal-[0-9]*Z | migration-[0-9]*Z) ;;
   *)
-    echo 'archon-pgsql: rehearse-begin returned no attempt name.' >&2
+    echo "archon-pgsql: $command returned no attempt name." >&2
     exit 1
     ;;
 esac
@@ -141,13 +225,29 @@ schema_home=$attempt_dir/archon-home
 mkdir -p "$schema_home"
 archon_code=0
 if command -v "$archon_bin" >/dev/null 2>&1; then
-  echo 'Archon is building its schema in the throwaway database.' >&2
+  echo "Archon is building its schema in the $command database." >&2
   (cd "$schema_home" && ARCHON_HOME="$schema_home" DATABASE_URL="$url" ARCHON_TELEMETRY_DISABLED=1 \
     "$archon_bin" project list) >"$attempt_dir/archon-schema.log" 2>&1 || archon_code=$?
 else
   echo "Archon ($archon_bin) is not on PATH." >"$attempt_dir/archon-schema.log"
   archon_code=127
 fi
-unset url handoff
 
-run_cli "container:$container" rehearse-finish "$attempt" "$archon_code"
+if [ "$command" = rehearse ]; then
+  unset url handoff
+  run_cli "container:$container" rehearse-finish "$attempt" "$archon_code"
+  exit $?
+fi
+
+unset handoff
+if ! run_cli "container:$container" migrate-copy "$attempt" "$archon_code"; then
+  unset url
+  exit 1
+fi
+check_dir=$attempt_dir/archon-check
+sqlite_runs=$(run_archon "$check_dir/sqlite-home" '' "$check_dir/sqlite-runs.json" workflow runs --all --json --limit "$RUN_LIMIT")
+sqlite_doctor=$(run_archon "$check_dir/sqlite-home" '' "$check_dir/sqlite-doctor.txt" doctor)
+pg_runs=$(run_archon "$check_dir/postgresql-home" "$url" "$check_dir/postgresql-runs.json" workflow runs --all --json --limit "$RUN_LIMIT")
+pg_doctor=$(run_archon "$check_dir/postgresql-home" "$url" "$check_dir/postgresql-doctor.txt" doctor)
+unset url
+run_cli "container:$container" migrate-finish "$attempt" "$sqlite_runs" "$sqlite_doctor" "$pg_runs" "$pg_doctor"

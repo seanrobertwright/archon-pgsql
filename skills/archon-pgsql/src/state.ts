@@ -42,6 +42,8 @@ export interface SkillState {
   port: number;
   lastPassedRehearsal?: PassedRehearsal;
   target?: TargetRecord;
+  /** Targets a later Migration replaced, oldest first. The skill never drops them (ADR-0004). */
+  retiredTargets?: TargetRecord[];
   originalDatabaseUrl?: OriginalDatabaseUrl;
 }
 
@@ -102,11 +104,14 @@ export async function readState(paths: StatePaths): Promise<SkillState | null> {
     state.lastPassedRehearsal = passed;
   }
   if (raw.target !== undefined) {
-    const target = raw.target;
-    if (!isRecord(target) || typeof target.database !== 'string' || target.database === '' || typeof target.attempt !== 'string') {
-      throw new Error(`${paths.state} has a target this skill did not write.`);
-    }
-    state.target = { database: target.database, attempt: target.attempt };
+    const target = parseTarget(raw.target);
+    if (!target) throw new Error(`${paths.state} has a target this skill did not write.`);
+    state.target = target;
+  }
+  if (raw.retiredTargets !== undefined) {
+    const retired = Array.isArray(raw.retiredTargets) ? raw.retiredTargets.map(parseTarget) : [undefined];
+    if (retired.some((t) => t === undefined)) throw new Error(`${paths.state} has retiredTargets this skill did not write.`);
+    state.retiredTargets = retired as TargetRecord[];
   }
   if (raw.originalDatabaseUrl !== undefined) {
     const original = raw.originalDatabaseUrl;
@@ -120,6 +125,13 @@ export async function readState(paths: StatePaths): Promise<SkillState | null> {
     state.originalDatabaseUrl = { line: original.line, fileExisted: original.fileExisted };
   }
   return state;
+}
+
+function parseTarget(raw: unknown): TargetRecord | undefined {
+  if (!isRecord(raw) || typeof raw.database !== 'string' || raw.database === '' || typeof raw.attempt !== 'string') {
+    return undefined;
+  }
+  return { database: raw.database, attempt: raw.attempt };
 }
 
 function parsePassedRehearsal(raw: unknown): PassedRehearsal | undefined {

@@ -5,7 +5,14 @@ description: Moves an Archon installation from its SQLite database to PostgreSQL
 
 # archon-pgsql
 
-This version of the skill delivers four commands. `preflight` checks the Archon installation and brings up the PostgreSQL container that the rest of the skill builds on. `rehearse` copies a Snapshot of the live SQLite database into a throwaway PostgreSQL database while Archon keeps running, and verifies the copy, to find Schema mismatches and conversion faults before any downtime. `switch` points Archon at the Target database, and `revert` points it back at the SQLite Source database. Migration, which fills the Target database, and status are not available yet, so `switch` refuses until a Migration has recorded a Target. If the user asks for a Migration or status, say so plainly and offer to run `preflight` and `rehearse`. Do not improvise a migration by other means, and never point `DATABASE_URL` at a database by hand.
+This version of the skill delivers these commands:
+
+- `preflight` checks the Archon installation and brings up the PostgreSQL container that the rest of the skill builds on.
+- `rehearse` copies a Snapshot of the live SQLite database into a throwaway PostgreSQL database while Archon keeps running, and verifies the copy. It finds Schema mismatches and conversion faults before any downtime.
+- `quiesce-check` and `migrate` carry out the Migration: with Archon stopped by an approved Restart plan, they copy a Snapshot of the SQLite Source database into the Target database and verify it.
+- `switch` points Archon at the Target database, and `revert` points it back at the SQLite Source database.
+
+A status command is not available yet. If the user asks for one, say so plainly and use `archon version` as described at the end. Do not improvise a migration by other means, and never point `DATABASE_URL` at a database by hand.
 
 ## Running a command
 
@@ -45,16 +52,71 @@ The attempt folder's `rehearsal.json` records the outcome, the Snapshot, copy an
 
 A passed Rehearsal records, in the skill's `state.json`, the skill version (a digest of the skill's code) and the Archon version it passed with.
 
+## The Restart plan
+
+A Migration stops Archon, and a Switch or Revert restarts it. Before any of them stops anything, there must be a Restart plan that the user approved: `restart-plan.md` in the skill's state folder (`archon-pgsql` under the Archon home). Write it like this:
+
+1. Discover every process that keeps Archon running, and what supervises each:
+   - a Windows scheduled task (`Get-ScheduledTask`) or service (`Get-Service`, `sc.exe qc`)
+   - a systemd unit (`systemctl list-units`, with `--user` too)
+   - a launchd agent or daemon (`launchctl list`)
+   - pm2 (`pm2 list`)
+   - a Docker container (`docker ps`)
+   - a plain terminal
+
+   Find the processes by their command line (`archon serve`, the Archon server, any `archon` CLI still running), and read the Archon home's `server.json` for the server's pid and port. A process can be supervised by more than one thing, for example pm2 started by a scheduled task. Follow each one to the top.
+2. Write `restart-plan.md` with one section per process: what it is, its supervisor, and the exact commands to stop it, to start it and to confirm each. Add one section that confirms Archon is fully stopped:
+   - no Archon process remains
+   - the server port is closed
+   - `server.json`'s pid no longer runs
+
+   Stop a supervisor in a way that keeps it from restarting Archon behind you. For a process in a plain terminal, the steps are for the user to carry out; say so in the plan.
+3. Show the plan to the user and ask for approval. Do not stop anything until they approve. When they do, append a line `Approved: <UTC time> by the user` to the plan. Never add that line without their approval. If they ask for changes, change the plan and ask again.
+
+Switch and Revert reuse the approved plan. When the plan no longer matches what runs (a stop or confirm command fails, or a new supervisor appears), stop, fix the plan, and get it approved again.
+
+## migrate
+
+Run `preflight` first. Then, in this order:
+
+1. Run `quiesce-check` while Archon is still running. It refuses unless:
+   - the Restart plan is approved
+   - a Rehearsal has passed with the current skill version and Archon version
+   - Archon is on SQLite
+   - no workflow run is `running`
+
+   It lists any running runs. Tell the user which ones they are, and wait for them to finish or to be paused; never cancel a run yourself. Paused and approval-waiting runs are fine. When it says a Rehearsal is missing or out of date, run `rehearse` first.
+2. Stop every Archon process by the plan, and run the plan's confirm steps. Do not go on until no Archon process remains, the server port is closed and `server.json`'s pid no longer runs.
+3. Run `migrate`. It checks again that `server.json`'s process is gone and the port is closed, and refuses if not. It then takes the Snapshot: it copies `archon.db`, `-wal` and `-shm` as a set into `attempts/migration-<UTC time>` and opens only the copy. If a run is `running` in the Snapshot, it refuses and lists the runs: start Archon again by the plan, and begin again at step 1. Otherwise it runs the first Attempt:
+   - It creates a new database and has Archon build its schema there.
+   - It copies every row and verifies the row counts and the content checksums.
+   - It runs `archon workflow runs --all --json` and `archon doctor` against a copy of the Snapshot and against the new database, and compares the results. The outputs are kept in the attempt folder's `archon-check` folder.
+4. When `migrate` passes, it records the database as the Target. Before you switch, read both sides' outputs in `archon-check` yourself:
+   - the same runs, with the same statuses
+   - the same doctor checks, with the same results
+   - the Database check passing on PostgreSQL
+
+   If anything differs that the command did not catch, do not switch: tell the user what differs, and start Archon again on SQLite by the plan. Otherwise run `switch`, restart Archon by the plan, and prove it is on PostgreSQL as described under switch and revert. Tell the user the Target's name and the attempt folder.
+5. When `migrate` fails, Archon stays stopped. Follow "When Verification fails" below, with `migrate --retry` in place of `rehearse --retry`; each retry copies the same Snapshot into a fresh database. A Migration takes at most three Attempts, and stops early when two in a row have the same failure signature. After the last failure, start Archon again on SQLite by the plan, confirm it with `archon version`, and tell the user what failed. The last Attempt's database is left in the skill's container for inspection.
+
+A Schema mismatch or a failure to build the schema also stops the Migration. Start Archon again on SQLite by the plan, and show the user the report.
+
+Never copy the Snapshot or any database out of the Archon home or the skill's container. They hold the user's data.
+
+When a Migration replaces an earlier Target, the earlier one becomes a Retired target. The skill keeps it; removing it is a manual step for the user.
+
 ## When Verification fails
 
-A failed Verification appends a section to `verification-report.md` in the attempt folder and prints its path. The section names the Attempt, the failing tables, a sample of differing rows and the failure signature. Every later Attempt of the same Rehearsal appends its own section to the same file.
+A failed Verification appends a section to `verification-report.md` in the attempt folder and prints its path. The section names the Attempt, the failing tables, a sample of differing rows and the failure signature. A Migration's section can also name Archon's run list or doctor report. Every later Attempt of the same Rehearsal or Migration appends its own section to the same file.
 
 1. Read the newest section. Investigate the cause in the skill's code and the Snapshot. Do not open the live `archon.db`.
 2. Under that section's `root-cause analysis` heading, replace the placeholder with what went wrong and why. Under its `recommended fixes` heading, replace the placeholder with the fixes. Edit only those two placeholders; never change or delete anything else in the file, including earlier sections.
-3. Apply a fix only when it lies entirely in the skill's own conversion and mapping code: `src/convert.ts`, `src/plan.ts` (the column mapping and the known-drift list) and `src/timestamps.ts`. Never change Archon's source, Archon's schema, the Source database, the Snapshot or any other file under the Archon home.
+3. Apply a fix only when it lies entirely in the skill's own conversion and mapping code: `src/convert.ts`, `src/plan.ts` (the column mapping and the known-drift list) and `src/timestamps.ts`. For a Migration, `src/archon-check.ts` (how both sides' Archon output is compared) is in that list too. Never change Archon's source, Archon's schema, the Source database, the Snapshot or any other file under the Archon home.
 4. When a fix needs anything else, write it under recommended fixes as a recommendation for the user, and stop. Tell the user what it needs and why.
-5. After a fix, run `rehearse --retry`. It runs the next Attempt on the same Snapshot.
-6. Stop, and tell the user, when two consecutive Attempts have the same failure signature. `rehearse` says so, and `rehearse --retry` then refuses. It also refuses after three Attempts. Do not get round either refusal by starting a new Rehearsal without `--retry`. Report to the user instead.
+5. After a fix, run `rehearse --retry` (or `migrate --retry`). It runs the next Attempt on the same Snapshot.
+6. Stop, and tell the user, when two consecutive Attempts have the same failure signature. The command says so, and `--retry` then refuses. It also refuses after three Attempts. Do not get round either refusal by starting a new Rehearsal or Migration without `--retry`. Report to the user instead.
+
+A fix changes the skill version, so the next Migration needs a new passed Rehearsal first. A fix made during a Migration still applies to that Migration's next Attempt.
 
 Sample values of columns that may hold credentials are hidden in the report. Never copy such values into the report, or into anything else, from the Snapshot or the database.
 
@@ -73,7 +135,7 @@ Both commands print the URL nowhere; it holds the database password. Never print
 
 After either command succeeds:
 
-1. Restart Archon. Stop and start every Archon process the way the user runs it (a supervisor, a service, a scheduled task, a container or a terminal). If you do not know how the user runs Archon, ask before stopping anything.
+1. Restart Archon by the approved Restart plan: stop and start every process it lists, and run its confirm steps. If there is no approved plan, write one and get it approved first, as described under The Restart plan.
 2. Run `archon version` on the host. Its `Database:` line must name the expected backend: `postgresql` after `switch`, `sqlite` after `revert`.
 3. Find the restarted server's database-selection line in its log: a `db.connection_..._selected` entry written after the restart (`db.connection_sqlite_selected` on SQLite). Archon's logs are under the Archon home's `logs` folder, unless the user's supervisor sends them elsewhere. It must name the same backend.
 4. Report success only when both agree with the expected backend. If either disagrees, or the log line is missing, say exactly what each showed and stop. A `DATABASE_URL` set in the shell, the user environment or a supervisor's environment can override `.env`; `switch` and `revert` warn when they see one in the shell or user environment.
