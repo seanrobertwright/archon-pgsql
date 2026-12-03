@@ -17,13 +17,32 @@ export interface PassedRehearsal {
   archonCommit: string;
 }
 
-/** What the skill records about the container it manages, and the last passed Rehearsal. */
+/** The Target database: the database in the skill's container that a Switch points Archon at. */
+export interface TargetRecord {
+  database: string;
+  /** The attempt folder, under `attempts`, whose Snapshot the Target was copied from. */
+  attempt: string;
+}
+
+/**
+ * The line that assigned `DATABASE_URL` in the Archon home's env file before the first Switch,
+ * which Revert restores: its exact text, or null when there was none. `fileExisted` is false when
+ * there was no env file at all.
+ */
+export interface OriginalDatabaseUrl {
+  line: string | null;
+  fileExisted: boolean;
+}
+
+/** What the skill records about its container, the Target, and the last passed Rehearsal. */
 export interface SkillState {
   container: string;
   volume: string;
   image: string;
   port: number;
   lastPassedRehearsal?: PassedRehearsal;
+  target?: TargetRecord;
+  originalDatabaseUrl?: OriginalDatabaseUrl;
 }
 
 export interface StatePaths {
@@ -81,6 +100,24 @@ export async function readState(paths: StatePaths): Promise<SkillState | null> {
     const passed = parsePassedRehearsal(raw.lastPassedRehearsal);
     if (!passed) throw new Error(`${paths.state} has a lastPassedRehearsal this skill did not write.`);
     state.lastPassedRehearsal = passed;
+  }
+  if (raw.target !== undefined) {
+    const target = raw.target;
+    if (!isRecord(target) || typeof target.database !== 'string' || target.database === '' || typeof target.attempt !== 'string') {
+      throw new Error(`${paths.state} has a target this skill did not write.`);
+    }
+    state.target = { database: target.database, attempt: target.attempt };
+  }
+  if (raw.originalDatabaseUrl !== undefined) {
+    const original = raw.originalDatabaseUrl;
+    if (
+      !isRecord(original) ||
+      (original.line !== null && typeof original.line !== 'string') ||
+      typeof original.fileExisted !== 'boolean'
+    ) {
+      throw new Error(`${paths.state} has an originalDatabaseUrl this skill did not write.`);
+    }
+    state.originalDatabaseUrl = { line: original.line, fileExisted: original.fileExisted };
   }
   return state;
 }

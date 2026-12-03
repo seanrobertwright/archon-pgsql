@@ -1,6 +1,7 @@
 import { readHostFacts } from './config';
 import { preflight, type Output } from './preflight';
 import { parseAttemptName, parseExitCode, rehearseBegin, rehearseFinish } from './rehearse';
+import { revertToSource, switchToTarget } from './switch';
 
 const USAGE = `Usage: archon-pgsql <command>
 
@@ -11,7 +12,12 @@ Commands:
                        database built by the installed Archon, and verify it: row counts and
                        content checksums.
                        --replace drops a leftover archon_rehearsal database first
-                       --retry runs the next Attempt of the newest failed Rehearsal, on its Snapshot`;
+                       --retry runs the next Attempt of the newest failed Rehearsal, on its Snapshot
+  switch               Point Archon at the Target database: sets only the DATABASE_URL line of the
+                       Archon home's env file, after a backup. Restart Archon afterwards.
+  revert               Point Archon back at its SQLite database: restores the DATABASE_URL line it
+                       had before the Switch, after a backup, and first reports what exists only
+                       in PostgreSQL. Restart Archon afterwards.`;
 
 /** Writes results to stdout, or to stderr when stdout carries data for the entry point. */
 function output(infoToStderr: boolean): Output {
@@ -44,6 +50,12 @@ async function main(args: string[]): Promise<number> {
     case 'preflight':
       if (rest.length > 0) return usageError('preflight takes no arguments.');
       return preflight(readHostFacts(process.env), output(false));
+    case 'switch':
+      if (rest.length > 0) return usageError('switch takes no arguments.');
+      return switchToTarget(readHostFacts(process.env), output(false));
+    case 'revert':
+      if (rest.length > 0) return usageError('revert takes no arguments.');
+      return revertToSource(readHostFacts(process.env), output(false));
     case 'rehearse':
       return usageError('run rehearse through bin/archon-pgsql, which runs Archon on the host between its steps.');
     case 'rehearse-begin': {

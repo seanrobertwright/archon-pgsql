@@ -4,5 +4,6 @@
     "MD013": false
   },
   "globs": ["**/*.md"],
-  "ignores": ["node_modules/**"]
+  // .wt holds local git worktrees, each with its own node_modules.
+  "ignores": ["**/node_modules/**", ".wt/**"]
 }

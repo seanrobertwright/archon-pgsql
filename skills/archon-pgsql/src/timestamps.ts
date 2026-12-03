@@ -76,7 +76,7 @@ export function formatUtcIso(t: UtcTimestamp): string {
   return `${formatUtcDigits(t).replace(' ', 'T')}Z`;
 }
 
-/** The current UTC time to the millisecond as `YYYYMMDDTHHMMSSmmmZ`, for naming attempt folders. */
+/** The current UTC time to the millisecond as `YYYYMMDDTHHMMSSmmmZ`, for naming attempt folders and backups. */
 export function utcStamp(now: Date = new Date()): string {
   return (
     `${pad(now.getUTCFullYear(), 4)}${pad(now.getUTCMonth() + 1, 2)}${pad(now.getUTCDate(), 2)}T` +
