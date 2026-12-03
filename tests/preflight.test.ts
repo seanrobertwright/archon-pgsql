@@ -8,27 +8,15 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isWindows, runCli, type Names, type Run } from './support/cli';
+import { docker } from './support/docker';
 
-const isWindows = process.platform === 'win32';
-const repoRoot = join(import.meta.dir, '..');
-const binDir = join(repoRoot, 'skills', 'archon-pgsql', 'bin');
 const runId = crypto.randomUUID().slice(0, 8);
 const TIMEOUT_MS = 180_000;
 
 const homes: string[] = [];
 const containers: string[] = [];
 const volumes: string[] = [];
-
-interface Run {
-  code: number;
-  stdout: string;
-  stderr: string;
-}
-
-interface Names {
-  container: string;
-  volume: string;
-}
 
 function names(label: string): Names {
   const n = { container: `apg-test-${runId}-${label}-pg`, volume: `apg-test-${runId}-${label}-vol` };
@@ -43,51 +31,8 @@ async function scratchHome(): Promise<string> {
   return home;
 }
 
-/** The test runner's environment without anything that would leak the operator's own setup in. */
-function baseEnv(): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(Bun.env)) {
-    if (value === undefined) continue;
-    if (key === 'DATABASE_URL' || key === 'BETTER_AUTH_SECRET' || key.startsWith('ARCHON')) continue;
-    env[key] = value;
-  }
-  return env;
-}
-
 async function preflight(home: string, n: Names, extra: Record<string, string> = {}): Promise<Run> {
-  const cmd = isWindows
-    ? ['pwsh', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(binDir, 'archon-pgsql.ps1'), 'preflight']
-    : ['bash', join(binDir, 'archon-pgsql'), 'preflight'];
-  const proc = Bun.spawn(cmd, {
-    env: {
-      ...baseEnv(),
-      ARCHON_HOME: home,
-      ARCHON_PGSQL_CONTAINER: n.container,
-      ARCHON_PGSQL_VOLUME: n.volume,
-      // Keep the host's real Archon (and its registered projects) out of these tests.
-      ARCHON_PGSQL_ARCHON_BIN: 'archon-pgsql-test-no-archon',
-      ...extra,
-    },
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { code, stdout, stderr };
-}
-
-async function docker(...args: string[]): Promise<string> {
-  const proc = Bun.spawn(['docker', ...args], { stdout: 'pipe', stderr: 'pipe' });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  if (code !== 0) throw new Error(`docker ${args.join(' ')} failed: ${stderr}`);
-  return stdout.trim();
+  return runCli(home, n, ['preflight'], extra);
 }
 
 async function containerFacts(name: string): Promise<Record<string, unknown>> {

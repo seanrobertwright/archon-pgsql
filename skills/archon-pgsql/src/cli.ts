@@ -1,22 +1,35 @@
 import { readHostFacts } from './config';
 import { preflight, type Output } from './preflight';
+import { parseAttemptName, parseExitCode, rehearseBegin, rehearseFinish } from './rehearse';
 
 const USAGE = `Usage: archon-pgsql <command>
 
 Commands:
-  preflight   Check this Archon installation and bring up the skill's PostgreSQL container`;
+  preflight            Check this Archon installation and bring up the skill's PostgreSQL container
+  rehearse [--replace] Copy a Snapshot of the live SQLite database into a throwaway PostgreSQL
+                       database built by the installed Archon, and compare row counts.
+                       --replace drops a leftover archon_rehearsal database first`;
 
-const out: Output = {
-  info: (line) => {
-    console.log(line);
-  },
-  warn: (line) => {
-    console.error(`warning: ${line}`);
-  },
-  refuse: (line) => {
-    console.error(`refused: ${line}`);
-  },
-};
+/** Writes results to stdout, or to stderr when stdout carries data for the entry point. */
+function output(infoToStderr: boolean): Output {
+  return {
+    info: (line) => {
+      if (infoToStderr) console.error(line);
+      else console.log(line);
+    },
+    warn: (line) => {
+      console.error(`warning: ${line}`);
+    },
+    refuse: (line) => {
+      console.error(`refused: ${line}`);
+    },
+  };
+}
+
+function usageError(message: string): number {
+  console.error(`archon-pgsql: ${message}\n\n${USAGE}`);
+  return 2;
+}
 
 async function main(args: string[]): Promise<number> {
   const [command, ...rest] = args;
@@ -24,15 +37,30 @@ async function main(args: string[]): Promise<number> {
     console.log(USAGE);
     return command === undefined ? 2 : 0;
   }
-  if (command !== 'preflight') {
-    console.error(`archon-pgsql: unknown command "${command}".\n\n${USAGE}`);
-    return 2;
+  switch (command) {
+    case 'preflight':
+      if (rest.length > 0) return usageError('preflight takes no arguments.');
+      return preflight(readHostFacts(process.env), output(false));
+    case 'rehearse':
+      return usageError('run rehearse through bin/archon-pgsql, which runs Archon on the host between its steps.');
+    case 'rehearse-begin': {
+      // Internal: the entry point's first Rehearsal step. Its stdout is one line for the entry point.
+      if (rest.length > 1 || (rest.length === 1 && rest[0] !== '--replace')) {
+        return usageError('rehearse takes no arguments other than --replace.');
+      }
+      const handoff = await rehearseBegin(readHostFacts(process.env), output(true), rest[0] === '--replace');
+      if (!handoff) return 1;
+      process.stdout.write(`${handoff.attempt}\t${handoff.url}\n`);
+      return 0;
+    }
+    case 'rehearse-finish': {
+      // Internal: the entry point's last Rehearsal step, after Archon built its schema.
+      if (rest.length !== 2) return usageError('rehearse-finish takes an attempt name and an exit code.');
+      return rehearseFinish(readHostFacts(process.env), output(false), parseAttemptName(rest[0]), parseExitCode(rest[1]));
+    }
+    default:
+      return usageError(`unknown command "${command}".`);
   }
-  if (rest.length > 0) {
-    console.error(`archon-pgsql: preflight takes no arguments.\n\n${USAGE}`);
-    return 2;
-  }
-  return preflight(readHostFacts(process.env), out);
 }
 
 try {

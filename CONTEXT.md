@@ -29,7 +29,7 @@ Bringing Archon to a stop with no workflow run in progress, so the Source databa
 _Avoid_: freeze, maintenance mode
 
 **Snapshot**:
-A consistent copy of the Source database, taken after Quiesce, that the Migration reads instead of the live file.
+A consistent copy of the Source database that a Migration or Rehearsal reads instead of the live file. A Migration takes it after Quiesce; a Rehearsal takes it while Archon keeps running.
 _Avoid_: backup, dump
 
 **Schema mismatch**:
