@@ -39,7 +39,7 @@ function isManaged(labels: Record<string, string>): boolean {
  * True when `url` is the address of this skill's own container with its own login: a PostgreSQL
  * URL for 127.0.0.1 or localhost on the recorded port, with the stored user and password.
  */
-function isOwnDatabaseUrl(url: string, credentials: Credentials | null, state: SkillState | null): boolean {
+export function isOwnDatabaseUrl(url: string, credentials: Credentials | null, state: SkillState | null): boolean {
   if (!credentials || !state) return false;
   let parsed: URL;
   try {

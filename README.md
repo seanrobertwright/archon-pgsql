@@ -2,7 +2,7 @@
 
 An agent skill for Claude Code, Codex and pi that moves an Archon installation's data from SQLite to PostgreSQL running in Docker, and lets the operator choose which database Archon uses.
 
-This version delivers the skill folder, the install scripts, and two commands: `preflight`, which checks the installation and brings up the skill's PostgreSQL container, and `rehearse`, which copies a Snapshot of the live SQLite database into a throwaway PostgreSQL database while Archon keeps running. Migration, Switch, Revert and status come in later versions.
+This version delivers the skill folder, the install scripts, and four commands: `preflight`, which checks the installation and brings up the skill's PostgreSQL container; `rehearse`, which copies a Snapshot of the live SQLite database into a throwaway PostgreSQL database while Archon keeps running; and `switch` and `revert`, which point Archon at the Target database and back at SQLite. Migration, which fills the Target database, and status come in later versions.
 
 The glossary is in [CONTEXT.md](CONTEXT.md) and the design decisions are in [docs/adr](docs/adr).
 
@@ -59,6 +59,8 @@ skills/archon-pgsql/bin/archon-pgsql rehearse
 
 `rehearse --retry` runs the next Attempt of the newest failed Rehearsal on the same Snapshot, and appends any new failure to the same report. It refuses after three Attempts, and when the last two Attempts failed with the same signature.
 
+`switch` sets the `DATABASE_URL` line of the Archon home's `.env` to the Target database's URL. `revert` restores the line that was there before the first Switch, or removes the line when there was none. Each first copies `.env` to a timestamped backup, and changes no other byte of the file: other lines, line endings and the trailing newline stay as they were. Before it reverts, `revert` reports how many workflow runs and conversations exist only in PostgreSQL. `switch` refuses when there is no Target database yet, and when `DATABASE_URL` already names a database the skill did not configure. Neither command opens the live SQLite files. Restart Archon after either.
+
 `preflight` refuses, with a non-zero exit, when Docker is not running, when `DATABASE_URL` is already set to a database the skill did not configure, when `config.yaml` selects `store: files`, or when a container named `archon-postgres` or a volume named `archon-pgdata` exists that the skill did not create. Otherwise it creates or reuses a `postgres:17.12-alpine` container, restarting with Docker and allowing 200 connections, bound to `127.0.0.1`, on port 5432 or the next free port.
 
 ## What the skill keeps on disk
@@ -66,7 +68,8 @@ skills/archon-pgsql/bin/archon-pgsql rehearse
 The skill's state folder is `archon-pgsql` under the Archon home (`~/.archon` unless `ARCHON_HOME` says otherwise):
 
 - `credentials.json`: the database user and its random password, written with mode 0600. On Windows, the entry point also limits the folder's access list to the current user. The password is never printed or logged.
-- `state.json`: the container, volume, image and port, and the last passed Rehearsal's folder, skill version and Archon version.
+- `state.json`: the container, volume, image and port, the last passed Rehearsal's folder, skill version and Archon version, the Target database, and the `DATABASE_URL` line `.env` had before the first Switch (or that it had none).
+- `backups/env-<UTC time>`: the copy of `.env` that `switch` or `revert` took before changing it, mode 0600.
 - `attempts/rehearsal-<UTC time>`: one folder per Rehearsal, holding the Snapshot (a full copy of the SQLite database), `rehearsal.json`, `archon-schema.log`, the scratch Archon home Archon ran in, `mismatch-report.md` when there was a Schema mismatch, and `verification-report.md` when an Attempt failed Verification. Delete old attempt folders yourself when you no longer need them.
 
 ## Security notes
@@ -74,7 +77,8 @@ The skill's state folder is `archon-pgsql` under the Archon home (`~/.archon` un
 - The PostgreSQL port is bound to `127.0.0.1` only.
 - The password reaches the PostgreSQL container as a file copied in before its first start, not as an environment variable, so `docker inspect` does not show it.
 - During `rehearse`, the CLI container joins the PostgreSQL container's network instead of having none. The host's `archon` gets the throwaway database's URL, which holds the password, in its environment only; the skill does not print it or write it to disk.
-- The CLI container gets the Docker socket, which is equivalent to root access on the Docker host. It runs with no network, a read-only root filesystem and `no-new-privileges`, and on Linux as the invoking user.
+- `switch` writes the Target's URL, which holds the password, to the Archon home's `.env`, because Archon reads it from there. The backups of `.env` in the state folder can hold it too; they are written with mode 0600. `switch` and `revert` never print the URL. They join the PostgreSQL container's network when it is running.
+- The CLI container gets the Docker socket, which is equivalent to root access on the Docker host. It runs with no network (except as described above for `rehearse`, `switch` and `revert`), a read-only root filesystem and `no-new-privileges`, and on Linux as the invoking user.
 
 ## Development
 

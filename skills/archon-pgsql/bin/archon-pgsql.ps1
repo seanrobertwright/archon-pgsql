@@ -104,6 +104,22 @@ function Get-CliArgs([string]$network, [string[]]$cliArgs) {
   ) + @($cliArgs | Where-Object { $null -ne $_ })
 }
 
+$container = $env:ARCHON_PGSQL_CONTAINER
+if (-not $container) { $container = 'archon-postgres' }
+function Test-ContainerRunning {
+  $running = & docker inspect --format '{{.State.Running}}' $container 2>$null
+  return ($LASTEXITCODE -eq 0 -and "$running".Trim() -eq 'true')
+}
+
+if ($args.Count -gt 0 -and ($args[0] -eq 'switch' -or $args[0] -eq 'revert')) {
+  # These reach the database through the PostgreSQL container's network when it is running.
+  # Revert works without it; switch then refuses.
+  $network = $(if (Test-ContainerRunning) { "container:$container" } else { 'none' })
+  $cliArgs = Get-CliArgs $network $args
+  & docker @cliArgs
+  exit $LASTEXITCODE
+}
+
 if ($args.Count -eq 0 -or $args[0] -ne 'rehearse') {
   $cliArgs = Get-CliArgs 'none' $args
   & docker @cliArgs
@@ -113,10 +129,7 @@ if ($args.Count -eq 0 -or $args[0] -ne 'rehearse') {
 # The Rehearsal runs in three steps, because only the host can run Archon: the CLI takes the
 # Snapshot and creates the throwaway database, the installed Archon builds its own schema there,
 # then the CLI copies the rows, checks them and drops the database.
-$container = $env:ARCHON_PGSQL_CONTAINER
-if (-not $container) { $container = 'archon-postgres' }
-$running = & docker inspect --format '{{.State.Running}}' $container 2>$null
-if ($LASTEXITCODE -ne 0 -or "$running".Trim() -ne 'true') {
+if (-not (Test-ContainerRunning)) {
   [Console]::Error.WriteLine("refused: The skill's PostgreSQL container `"$container`" is not running. Run preflight first.")
   exit 1
 }

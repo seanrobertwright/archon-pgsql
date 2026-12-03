@@ -94,17 +94,32 @@ run_cli() {
     "$BUN_IMAGE" bun /skill/src/cli.ts "$@"
 }
 
-if [ "${1-}" != rehearse ]; then
-  run_cli none "$@"
-  exit $?
-fi
+container=${ARCHON_PGSQL_CONTAINER:-archon-postgres}
+container_running() {
+  [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ]
+}
+
+case ${1-} in
+  rehearse) ;;
+  switch | revert)
+    # These reach the database through the PostgreSQL container's network when it is running.
+    # Revert works without it; switch then refuses.
+    network=none
+    if container_running; then network="container:$container"; fi
+    run_cli "$network" "$@"
+    exit $?
+    ;;
+  *)
+    run_cli none "$@"
+    exit $?
+    ;;
+esac
 
 # The Rehearsal runs in three steps, because only the host can run Archon: the CLI takes the
 # Snapshot and creates the throwaway database, the installed Archon builds its own schema there,
 # then the CLI copies the rows, checks them and drops the database.
 shift
-container=${ARCHON_PGSQL_CONTAINER:-archon-postgres}
-if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" != true ]; then
+if ! container_running; then
   echo "refused: The skill's PostgreSQL container \"$container\" is not running. Run preflight first." >&2
   exit 1
 fi

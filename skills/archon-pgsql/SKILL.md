@@ -5,7 +5,7 @@ description: Moves an Archon installation from its SQLite database to PostgreSQL
 
 # archon-pgsql
 
-This version of the skill delivers two commands. `preflight` checks the Archon installation and brings up the PostgreSQL container that the rest of the skill builds on. `rehearse` copies a Snapshot of the live SQLite database into a throwaway PostgreSQL database while Archon keeps running, and verifies the copy, to find Schema mismatches and conversion faults before any downtime. Migration, Switch, Revert and status are not available yet. If the user asks for one of them, say so plainly and offer to run `preflight` and `rehearse`. Do not improvise a migration by other means.
+This version of the skill delivers four commands. `preflight` checks the Archon installation and brings up the PostgreSQL container that the rest of the skill builds on. `rehearse` copies a Snapshot of the live SQLite database into a throwaway PostgreSQL database while Archon keeps running, and verifies the copy, to find Schema mismatches and conversion faults before any downtime. `switch` points Archon at the Target database, and `revert` points it back at the SQLite Source database. Migration, which fills the Target database, and status are not available yet, so `switch` refuses until a Migration has recorded a Target. If the user asks for a Migration or status, say so plainly and offer to run `preflight` and `rehearse`. Do not improvise a migration by other means, and never point `DATABASE_URL` at a database by hand.
 
 ## Running a command
 
@@ -62,6 +62,22 @@ When it refuses because `archon_rehearsal` already exists, another Rehearsal is 
 
 The Snapshot in the attempt folder is a full copy of the SQLite database. It is kept as evidence. Tell the user its folder; they can delete old attempt folders themselves.
 
+## switch and revert
+
+Both commands change one file, the Archon home's `.env`, and in it only the line that assigns `DATABASE_URL`. Each first copies the file to `archon-pgsql/backups/env-<UTC time>` under the Archon home and prints the backup's path. Neither copies any data, and neither opens the live SQLite files. Never edit `.env` yourself to do what they do.
+
+- `switch` sets the `DATABASE_URL` line to the Target database's URL. When Archon was on SQLite, it first records the line it replaces, or that there was none, in the skill's `state.json`. It refuses when there is no Target yet, when the skill's container is not running, and when `DATABASE_URL` names a database the skill did not configure. Never remove the user's own setting to get past that refusal; explain it and let the user decide.
+- `revert` restores the recorded line exactly, or removes the line when there was none. Before that it prints how many workflow runs and conversations exist only in PostgreSQL. Tell the user those counts before you restart Archon: those runs and conversations stay in PostgreSQL, and Archon will not show them on SQLite (ADR-0001). If it warns that it could not count them, pass that on. It refuses when the line now names a database the skill did not write; the user changed it, so leave it alone.
+
+Both commands print the URL nowhere; it holds the database password. Never print, read aloud or copy the `DATABASE_URL` line or a backup's contents.
+
+After either command succeeds:
+
+1. Restart Archon. Stop and start every Archon process the way the user runs it (a supervisor, a service, a scheduled task, a container or a terminal). If you do not know how the user runs Archon, ask before stopping anything.
+2. Run `archon version` on the host. Its `Database:` line must name the expected backend: `postgresql` after `switch`, `sqlite` after `revert`.
+3. Find the restarted server's database-selection line in its log: a `db.connection_..._selected` entry written after the restart (`db.connection_sqlite_selected` on SQLite). Archon's logs are under the Archon home's `logs` folder, unless the user's supervisor sends them elsewhere. It must name the same backend.
+4. Report success only when both agree with the expected backend. If either disagrees, or the log line is missing, say exactly what each showed and stop. A `DATABASE_URL` set in the shell, the user environment or a supervisor's environment can override `.env`; `switch` and `revert` warn when they see one in the shell or user environment.
+
 ## Which database is Archon using?
 
-Run `archon version` on the host. Its `Database:` line names the backend (`sqlite` or `postgresql`) that Archon selects from your shell and the Archon home's `.env`. A server started by a supervisor with its own environment can differ; say so if the user runs one.
+Run `archon version` on the host. Its `Database:` line names the backend (`sqlite` or `postgresql`) that Archon selects from your shell and the Archon home's `.env`. A server started by a supervisor with its own environment can differ; say so if the user runs one, and check the server's database-selection log line as described under switch and revert.
