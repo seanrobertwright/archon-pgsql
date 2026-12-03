@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# archon-pgsql entry point for Linux and macOS. It checks Docker, gathers the host facts the CLI
+# cannot see from inside a container, then runs the skill's TypeScript CLI in a pinned Bun image.
+set -euo pipefail
+
+BUN_IMAGE='oven/bun:1.4.5-alpine'
+
+bin_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+skill_dir=$(dirname -- "$bin_dir")
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo 'refused: Docker is not installed. Install Docker, start it, and try again.' >&2
+  exit 1
+fi
+if ! docker info >/dev/null 2>&1; then
+  echo 'refused: Docker is not running. Start Docker and try again.' >&2
+  exit 1
+fi
+
+archon_home=${ARCHON_HOME:-$HOME/.archon}
+case $archon_home in
+  # A literal leading tilde, as Archon expands it.
+  \~) archon_home=$HOME ;;
+  \~/*) archon_home=$HOME/${archon_home#\~/} ;;
+esac
+if [ ! -d "$archon_home" ]; then
+  echo "refused: The Archon home $archon_home does not exist. Install and run Archon first." >&2
+  exit 1
+fi
+archon_home=$(CDPATH='' cd -- "$archon_home" && pwd -P)
+
+archon_bin=${ARCHON_PGSQL_ARCHON_BIN:-archon}
+ARCHON_PGSQL_ARCHON_VERSION=''
+project_envs=''
+mounts=()
+if command -v "$archon_bin" >/dev/null 2>&1; then
+  ARCHON_PGSQL_ARCHON_VERSION=$("$archon_bin" version 2>/dev/null | head -n 1 || true)
+  index=0
+  # `archon project list` prints a header, then one tab-separated row per project; PATH is column 5.
+  while IFS= read -r project_path; do
+    env_file="$project_path/.archon/.env"
+    if [ -n "$project_path" ] && [ -f "$env_file" ]; then
+      mounts+=(--mount "type=bind,source=$env_file,target=/host/projects/$index.env,readonly")
+      project_envs+="$env_file"$'\n'
+      index=$((index + 1))
+    fi
+  done < <("$archon_bin" project list 2>/dev/null | tail -n +2 | cut -f5 || true)
+fi
+
+ARCHON_PGSQL_SHELL_DATABASE_URL=${DATABASE_URL-}
+ARCHON_PGSQL_SHELL_BETTER_AUTH=''
+if [ -n "${BETTER_AUTH_SECRET-}" ]; then ARCHON_PGSQL_SHELL_BETTER_AUTH=1; fi
+ARCHON_PGSQL_HOST_HOME=$archon_home
+ARCHON_PGSQL_PROJECT_ENVS=$project_envs
+export ARCHON_PGSQL_ARCHON_VERSION ARCHON_PGSQL_SHELL_DATABASE_URL ARCHON_PGSQL_SHELL_BETTER_AUTH \
+  ARCHON_PGSQL_HOST_HOME ARCHON_PGSQL_PROJECT_ENVS
+
+socket=/var/run/docker.sock
+user_args=()
+if [ "$(uname -s)" = Linux ]; then
+  # Rootless Docker and other daemons announce their socket through DOCKER_HOST.
+  case ${DOCKER_HOST-} in unix://*) socket=${DOCKER_HOST#unix://} ;; esac
+  # Files the CLI writes under the Archon home stay owned by the invoking user.
+  user_args=(--user "$(id -u):$(id -g)" --group-add "$(stat -c %g "$socket")")
+fi
+
+passthrough=()
+for name in ARCHON_PGSQL_CONTAINER ARCHON_PGSQL_VOLUME; do
+  if [ -n "${!name-}" ]; then passthrough+=(-e "$name"); fi
+done
+
+exec docker run --rm -i \
+  --network none \
+  --read-only --tmpfs /tmp \
+  --security-opt no-new-privileges \
+  ${user_args[@]+"${user_args[@]}"} \
+  --mount "type=bind,source=$socket,target=/var/run/docker.sock" \
+  --mount "type=bind,source=$skill_dir,target=/skill,readonly" \
+  --mount "type=bind,source=$archon_home,target=/archon-home" \
+  ${mounts[@]+"${mounts[@]}"} \
+  -e ARCHON_PGSQL_ARCHON_VERSION -e ARCHON_PGSQL_SHELL_DATABASE_URL -e ARCHON_PGSQL_SHELL_BETTER_AUTH \
+  -e ARCHON_PGSQL_HOST_HOME -e ARCHON_PGSQL_PROJECT_ENVS \
+  ${passthrough[@]+"${passthrough[@]}"} \
+  -e BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 \
+  -w /skill \
+  "$BUN_IMAGE" bun /skill/src/cli.ts "$@"
