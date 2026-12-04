@@ -10,6 +10,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { buildArchonFixture } from './support/archon-fixture';
 import { runCli, type Names, type Run } from './support/cli';
 import { docker } from './support/docker';
 
@@ -26,6 +27,7 @@ const CONVERSATIONS = ['c0000000-0000-4000-8000-000000000001', 'c0000000-0000-40
 
 let home: string;
 let envPath: string;
+let live: Database | undefined;
 
 async function psql(database: string, command: string): Promise<string> {
   return docker('exec', names.container, 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'archon', '-d', database, '-Atc', command);
@@ -62,11 +64,13 @@ beforeAll(async () => {
   const state = (await Bun.file(statePath).json()) as Record<string, unknown>;
   await Bun.write(statePath, JSON.stringify({ ...state, target: { database: TARGET, attempt: ATTEMPT } }));
 
-  // Stand-ins for the live SQLite files. Nothing may open or change them.
-  for (const file of LIVE_FILES) await writeFile(join(home, file), crypto.getRandomValues(new Uint8Array(4096)));
+  // The live SQLite files, held open as a running Archon holds them. The skill may copy them to
+  // summarize them, but nothing may open or change them.
+  live = await buildArchonFixture(home);
 }, TIMEOUT_MS);
 
 afterAll(async () => {
+  live?.close();
   await docker('rm', '-f', names.container).catch(() => undefined);
   await docker('volume', 'rm', '-f', names.volume).catch(() => undefined);
   await rm(home, { recursive: true, force: true });
@@ -82,8 +86,13 @@ beforeEach(async () => {
   await rm(join(home, 'archon-pgsql', 'backups'), { recursive: true, force: true });
 });
 
+/**
+ * The Target here is built by hand, with no record of both sides from a Migration, so a Switch
+ * cannot tell whether the databases have Diverged; these tests are about the env file, so they
+ * switch to the existing Target anyway. Divergence has its own tests.
+ */
 async function cli(command: string): Promise<Run> {
-  return runCli(home, names, [command]);
+  return runCli(home, names, command === 'switch' ? [command, '--use-existing-target'] : [command]);
 }
 
 async function liveHashes(): Promise<Record<string, string>> {

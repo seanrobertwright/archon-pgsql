@@ -89,3 +89,26 @@ export function utcStamp(now: Date = new Date()): string {
 export function utcNowIso(now: Date = new Date()): string {
   return now.toISOString();
 }
+
+/**
+ * Orders two instants written as `parseUtcTimestamp` accepts them: negative when `a` is earlier,
+ * positive when later, 0 when equal. A string that is not an instant sorts before every instant.
+ */
+export function compareUtc(a: string, b: string): number {
+  const x = parseUtcTimestamp(a);
+  const y = parseUtcTimestamp(b);
+  if (!x || !y) return (x ? 1 : 0) - (y ? 1 : 0);
+  const fields = [
+    [x.year, y.year],
+    [x.month, y.month],
+    [x.day, y.day],
+    [x.hour, y.hour],
+    [x.minute, y.minute],
+    [x.second, y.second],
+  ] as const;
+  for (const [p, q] of fields) if (p !== q) return p - q;
+  // Fractions are digits after the point, trailing zeros removed: compare them padded alike.
+  const width = Math.max(x.fraction.length, y.fraction.length);
+  const [f, g] = [x.fraction.padEnd(width, '0'), y.fraction.padEnd(width, '0')];
+  return f < g ? -1 : f > g ? 1 : 0;
+}

@@ -2,7 +2,7 @@
 
 An agent skill for Claude Code, Codex and pi that moves an Archon installation's data from SQLite to PostgreSQL running in Docker, and lets the operator choose which database Archon uses.
 
-This version delivers the skill folder, the install scripts, and these commands: `preflight`, which checks the installation and brings up the skill's PostgreSQL container; `rehearse`, which copies a Snapshot of the live SQLite database into a throwaway PostgreSQL database while Archon keeps running; `quiesce-check` and `migrate`, which copy a Snapshot of the stopped SQLite database into the Target database and verify it; and `switch` and `revert`, which point Archon at the Target database and back at SQLite. A status command comes in a later version.
+This version delivers the skill folder, the install scripts, and these commands: `preflight`, which checks the installation and brings up the skill's PostgreSQL container; `rehearse`, which copies a Snapshot of the live SQLite database into a throwaway PostgreSQL database while Archon keeps running; `quiesce-check` and `migrate`, which copy a Snapshot of the stopped SQLite database into the Target database and verify it; `switch` and `revert`, which point Archon at the Target database and back at SQLite; and `status`, which shows the whole state at a glance.
 
 The glossary is in [CONTEXT.md](CONTEXT.md) and the design decisions are in [docs/adr](docs/adr).
 
@@ -67,7 +67,27 @@ The Migration needs Archon stopped, so the agent drives it with the operator. Fi
 4. On failure, Archon stays stopped. `migrate --retry` runs the next Attempt on the same Snapshot in a fresh database, and drops the failed Attempt's database, which Archon never used. It refuses after three Attempts, and when the last two failed with the same signature. The last failed Attempt's database is left for inspection, and the agent starts Archon again on SQLite.
 5. On success, `switch` points Archon at the Target, and the agent restarts Archon by the plan and confirms that it is on PostgreSQL.
 
-`switch` sets the `DATABASE_URL` line of the Archon home's `.env` to the Target database's URL. `revert` restores the line that was there before the first Switch, or removes the line when there was none. Each first copies `.env` to a timestamped backup, and changes no other byte of the file: other lines, line endings and the trailing newline stay as they were. Before it reverts, `revert` reports how many workflow runs and conversations exist only in PostgreSQL. `switch` refuses when there is no Target database yet, and when `DATABASE_URL` already names a database the skill did not configure. Neither command opens the live SQLite files. Restart Archon after either.
+`switch` sets the `DATABASE_URL` line of the Archon home's `.env` to the Target database's URL. `revert` restores the line that was there before the first Switch, or removes the line when there was none. Each first copies `.env` to a timestamped backup, and changes no other byte of the file: other lines, line endings and the trailing newline stay as they were. Before it reverts, `revert` reports how many workflow runs and conversations exist only in PostgreSQL. `switch` refuses when there is no Target database yet, and when `DATABASE_URL` already names a database the skill did not configure. Neither command opens the live SQLite files. Stop Archon before either and start it again after.
+
+Moving between the databases more than once never hides history silently. Every Migration, Switch and Revert records in `state.json` a summary of both sides:
+
+- per-table row counts
+- the highest workflow event order
+- each table's latest timestamp
+
+The SQLite side is read from a fresh copy of the live files. Before a Switch, `switch` reads both sides again. If either has gained data since the last record, the databases have Diverged: it refuses and prints what each side gained. It then offers two ways on:
+
+- (the default) a fresh Migration into a new database named with the UTC date, which makes the current Target a Retired target
+- `switch --use-existing-target`, which switches without copying anything
+
+When nothing has Diverged, a Switch copies nothing. The skill never drops a Retired target; `migrate` and `status` print the command that removes one.
+
+`status` shows:
+
+- the database the Archon home's `.env` selects
+- the Target and the Retired targets
+- the last Rehearsal and the last passed one, with its skill and Archon versions
+- whether the databases have Diverged
 
 `preflight` refuses, with a non-zero exit, when Docker is not running, when `DATABASE_URL` is already set to a database the skill did not configure, when `config.yaml` selects `store: files`, or when a container named `archon-postgres` or a volume named `archon-pgdata` exists that the skill did not create. Otherwise it creates or reuses a `postgres:17.12-alpine` container, restarting with Docker and allowing 200 connections, bound to `127.0.0.1`, on port 5432 or the next free port.
 
@@ -76,10 +96,11 @@ The Migration needs Archon stopped, so the agent drives it with the operator. Fi
 The skill's state folder is `archon-pgsql` under the Archon home (`~/.archon` unless `ARCHON_HOME` says otherwise):
 
 - `credentials.json`: the database user and its random password, written with mode 0600. On Windows, the entry point also limits the folder's access list to the current user. The password is never printed or logged.
-- `state.json`: the container, volume, image and port, the last passed Rehearsal's folder, skill version and Archon version, the Target database, the Retired targets, and the `DATABASE_URL` line `.env` had before the first Switch (or that it had none).
+- `state.json`: the container, volume, image and port, the last passed Rehearsal's folder, skill version and Archon version, the Target database, the Retired targets, the `DATABASE_URL` line `.env` had before the first Switch (or that it had none), and the summary of both sides from the last Migration, Switch or Revert.
 - `restart-plan.md`: the Restart plan the agent wrote and the operator approved.
 - `archon-cwd`: an empty git repository the skill runs Archon's read commands from, because Archon lists workflow runs only from inside one.
 - `backups/env-<UTC time>`: the copy of `.env` that `switch` or `revert` took before changing it, mode 0600.
+- `tmp`: the scratch copy of the live SQLite files that `switch`, `revert` and `status` summarize. Each removes its copy when it is done.
 - `attempts/rehearsal-<UTC time>`: one folder per Rehearsal, holding the Snapshot (a full copy of the SQLite database), `rehearsal.json`, `archon-schema.log`, the scratch Archon home Archon ran in, `mismatch-report.md` when there was a Schema mismatch, and `verification-report.md` when an Attempt failed Verification. - `attempts/migration-<UTC time>`: one folder per Migration, holding the Snapshot, `migration.json`, `archon-schema.log`, the scratch Archon home, `archon-check` (Archon's run lists and doctor reports from both sides, and the scratch homes they ran in, one holding a copy of the Snapshot), and the same reports as a Rehearsal.
 
 Delete old attempt folders yourself when you no longer need them.
@@ -89,8 +110,8 @@ Delete old attempt folders yourself when you no longer need them.
 - The PostgreSQL port is bound to `127.0.0.1` only.
 - The password reaches the PostgreSQL container as a file copied in before its first start, not as an environment variable, so `docker inspect` does not show it.
 - During `rehearse` and `migrate`, the CLI container joins the PostgreSQL container's network instead of having none. The host's `archon` gets the database's URL, which holds the password, in its environment only; the skill does not print it or write it to disk.
-- `switch` writes the Target's URL, which holds the password, to the Archon home's `.env`, because Archon reads it from there. The backups of `.env` in the state folder can hold it too; they are written with mode 0600. `switch` and `revert` never print the URL. They join the PostgreSQL container's network when it is running.
-- The CLI container gets the Docker socket, which is equivalent to root access on the Docker host. It runs with no network (except as described above for `rehearse`, `migrate`, `switch` and `revert`), a read-only root filesystem and `no-new-privileges`, and on Linux as the invoking user.
+- `switch` writes the Target's URL, which holds the password, to the Archon home's `.env`, because Archon reads it from there. The backups of `.env` in the state folder can hold it too; they are written with mode 0600. `switch` and `revert` never print the URL. They and `status` join the PostgreSQL container's network when it is running.
+- The CLI container gets the Docker socket, which is equivalent to root access on the Docker host. It runs with no network (except as described above for `rehearse`, `migrate`, `switch`, `revert` and `status`), a read-only root filesystem and `no-new-privileges`, and on Linux as the invoking user.
 
 ## Development
 

@@ -48,6 +48,8 @@ import { skillVersion } from './skill-version';
 import { takeStoppedSnapshot } from './snapshot';
 import { openSnapshot } from './source';
 import { readCredentials, readState, statePaths, writeState } from './state';
+import { summarizePg, summarizeSqlite, type SideSummary } from './summary';
+import { dropCommand } from './sync';
 import { connect, createDatabase, databaseExists, databaseUrl, dropDatabase } from './target';
 import { utcNowIso } from './timestamps';
 
@@ -383,6 +385,19 @@ export async function migrateFinish(facts: HostFacts, out: Output, attempt: stri
   record.outcome = 'passed';
   record.finishedAt = utcNowIso();
   await writeRecord(facts, MIGRATION, attempt, record);
+  // Both sides as the Migration leaves them: the baseline a later Switch compares with. The SQLite
+  // side is the Snapshot: Archon is stopped, so the live file is the same.
+  const snapshot = openSnapshot(attemptPath(facts, attempt, 'snapshot', 'archon.db'));
+  const target = connect(ctx.login, record.database);
+  let sqlite: SideSummary;
+  let postgresql: SideSummary;
+  try {
+    sqlite = summarizeSqlite(snapshot);
+    postgresql = await summarizePg(target);
+  } finally {
+    snapshot.close();
+    await target.close();
+  }
   const paths = statePaths(facts.archonHome);
   // Read again: preflight or a Switch may have rewritten the state file since this step started.
   const state = (await readState(paths)) ?? ctx.state;
@@ -395,10 +410,14 @@ export async function migrateFinish(facts: HostFacts, out: Output, attempt: stri
     ...state,
     target: { database: record.database, attempt },
     ...(retired.length > 0 ? { retiredTargets: retired } : {}),
+    sync: { event: 'migration', at: utcNowIso(), database: record.database, sqlite, postgresql },
   });
   out.info(`Migration passed on Attempt ${String(record.attempt)}. The Target database is now ${record.database}.`);
   if (previous && previous.database !== record.database) {
-    out.info(`The previous Target, ${previous.database}, is now a Retired target. The skill keeps it; removing it is a manual step.`);
+    out.info(`The previous Target, ${previous.database}, is now a Retired target. The skill keeps it, and never drops it.`);
+    out.info(
+      `To remove it once you no longer need its data, run: ${dropCommand(facts, ctx.login.user, previous.database)}`,
+    );
   }
   out.info(`Record: ${attemptHostPath(facts, attempt, MIGRATION.recordFile)}`);
   out.info('Next: run switch, restart Archon by the Restart plan, and confirm it is on PostgreSQL.');
