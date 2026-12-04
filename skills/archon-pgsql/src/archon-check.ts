@@ -4,11 +4,11 @@
  * --json` and `archon doctor` on each side; these pure functions compare the outputs. Details
  * name runs, fields and checks, never stored values.
  */
+import { asUuid } from './convert';
 import { formatUtcIso, parseUtcTimestamp } from './timestamps';
 
 const SHOWN_IDS = 5;
 const DATE_LIKE = /^\d{4}-\d{2}-\d{2}/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
@@ -52,7 +52,8 @@ function parseRunList(text: string): RunList | undefined {
 }
 
 /**
- * One value as both backends should agree on it: timestamps as UTC instants, UUIDs in lower case,
+ * One value as both backends should agree on it: timestamps as UTC instants, UUIDs lower case and
+ * dashed (SQLite's default ids are 32 bare hex digits, which PostgreSQL prints dashed),
  * JSON text parsed, object keys sorted. SQLite stores timestamps and JSON as text where
  * PostgreSQL has typed columns, so Archon may print the same value differently from each.
  */
@@ -62,7 +63,8 @@ function normalize(value: Json): Json {
       const instant = parseUtcTimestamp(value);
       if (instant) return formatUtcIso(instant);
     }
-    if (UUID.test(value)) return value.toLowerCase();
+    const uuid = asUuid(value);
+    if (uuid !== undefined) return uuid;
     const first = value.trimStart()[0];
     if (first === '{' || first === '[') {
       try {
@@ -102,7 +104,7 @@ export function compareRuns(sqliteText: string, pgText: string): string | null {
   if (!sqlite || !pg) return `Archon printed no run list on ${unreadable.join(' and ')}`;
 
   const byId = (list: RunList): Map<string, Record<string, Json>> =>
-    new Map(list.runs.map((run) => [run.id.toLowerCase(), run]));
+    new Map(list.runs.map((run) => [asUuid(run.id) ?? run.id.toLowerCase(), run]));
   const left = byId(sqlite);
   const right = byId(pg);
   const onlySqlite = [...left.keys()].filter((id) => !right.has(id)).sort();

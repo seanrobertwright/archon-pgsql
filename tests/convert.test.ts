@@ -67,7 +67,11 @@ const jsonText = fc
   .filter((text) => !text.includes('\\u0000'));
 
 const ARBITRARIES: Record<PgType, fc.Arbitrary<SqliteValue>> = {
-  uuid: fc.tuple(fc.uuid(), fc.boolean()).map(([id, upper]) => (upper ? id.toUpperCase() : id)),
+  // Archon's SQLite defaults make ids as 32 hex digits with no dashes; others are dashed.
+  uuid: fc.tuple(fc.uuid(), fc.boolean(), fc.boolean()).map(([id, upper, bare]) => {
+    const text = bare ? id.replaceAll('-', '') : id;
+    return upper ? text.toUpperCase() : text;
+  }),
   timestamptz: timestampText,
   timestamp: timestampText,
   jsonb: jsonText,
@@ -120,6 +124,13 @@ describe('conversion', () => {
     expect(toPg('9F1C2A3B-0000-4ABC-8DEF-ABCDEF012345', 'uuid')).toBe('9f1c2a3b-0000-4abc-8def-abcdef012345');
   });
 
+  test("writes an id of 32 hex digits, as Archon's SQLite defaults make it, as a dashed UUID", () => {
+    expect(toPg('9DB29F49A096D5D046778F7B8768791C', 'uuid')).toBe('9db29f49-a096-d5d0-4677-8f7b8768791c');
+    expect(canonicalFromSqlite('9db29f49a096d5d046778f7b8768791c', 'uuid')).toBe(
+      canonicalFromPg('9db29f49-a096-d5d0-4677-8f7b8768791c', 'uuid'),
+    );
+  });
+
   test('reads a timestamp without a zone as UTC', () => {
     expect(toPg('2026-03-29 01:30:00', 'timestamptz')).toBe('2026-03-29T01:30:00Z');
     expect(toPg('2026-03-29T03:30:00.5+02:00', 'timestamp')).toBe('2026-03-29 01:30:00.5');
@@ -132,6 +143,8 @@ describe('conversion', () => {
 
   test.each<[SqliteValue, PgType]>([
     ['not-a-uuid', 'uuid'],
+    ['9db29f49a096d5d046778f7b8768791', 'uuid'],
+    ['9db29f49-a096d5d046778f7b8768791c', 'uuid'],
     ['yesterday', 'timestamptz'],
     ['2026-02-30 00:00:00', 'timestamp'],
     ['{"a":', 'jsonb'],
