@@ -1,6 +1,6 @@
 ---
 name: archon-pgsql
-description: Moves an Archon installation from its SQLite database to PostgreSQL in Docker, switches Archon between the two, and reverts it to SQLite. Use when the user asks to move, migrate or switch Archon to Postgres or PostgreSQL, to revert or go back to SQLite, to set up Postgres for Archon, or asks which database Archon is using.
+description: Moves an Archon installation from its SQLite database to PostgreSQL in Docker, switches Archon between the two, and reverts it to SQLite. Use when the user asks to move, migrate or switch Archon to Postgres or PostgreSQL, to revert or go back to SQLite, to set up Postgres for Archon, asks which database Archon is using, or asks for the status of its databases.
 ---
 
 # archon-pgsql
@@ -10,9 +10,10 @@ This version of the skill delivers these commands:
 - `preflight` checks the Archon installation and brings up the PostgreSQL container that the rest of the skill builds on.
 - `rehearse` copies a Snapshot of the live SQLite database into a throwaway PostgreSQL database while Archon keeps running, and verifies the copy. It finds Schema mismatches and conversion faults before any downtime.
 - `quiesce-check` and `migrate` carry out the Migration: with Archon stopped by an approved Restart plan, they copy a Snapshot of the SQLite Source database into the Target database and verify it.
-- `switch` points Archon at the Target database, and `revert` points it back at the SQLite Source database.
+- `switch` points Archon at the Target database, and `revert` points it back at the SQLite Source database. Before a Switch, the skill checks whether the two databases have Diverged.
+- `status` shows the whole state at a glance.
 
-A status command is not available yet. If the user asks for one, say so plainly and use `archon version` as described at the end. Do not improvise a migration by other means, and never point `DATABASE_URL` at a database by hand.
+Do not improvise a migration by other means, and never point `DATABASE_URL` at a database by hand.
 
 ## Running a command
 
@@ -103,7 +104,7 @@ A Schema mismatch or a failure to build the schema also stops the Migration. Sta
 
 Never copy the Snapshot or any database out of the Archon home or the skill's container. They hold the user's data.
 
-When a Migration replaces an earlier Target, the earlier one becomes a Retired target. The skill keeps it; removing it is a manual step for the user.
+When a Migration replaces an earlier Target, the earlier one becomes a Retired target. The skill keeps it and never drops it. `migrate` and `status` print the command that removes one. Pass it on only if the user asks how to remove one, and never run it yourself.
 
 ## When Verification fails
 
@@ -126,9 +127,18 @@ The Snapshot in the attempt folder is a full copy of the SQLite database. It is 
 
 ## switch and revert
 
-Both commands change one file, the Archon home's `.env`, and in it only the line that assigns `DATABASE_URL`. Each first copies the file to `archon-pgsql/backups/env-<UTC time>` under the Archon home and prints the backup's path. Neither copies any data, and neither opens the live SQLite files. Never edit `.env` yourself to do what they do.
+Both commands change one file, the Archon home's `.env`, and in it only the line that assigns `DATABASE_URL`. Each first copies the file to `archon-pgsql/backups/env-<UTC time>` under the Archon home and prints the backup's path. Neither copies any data between the databases, and neither opens the live SQLite files. Never edit `.env` yourself to do what they do.
+
+Each also records, in `state.json`, a summary of both sides: per-table row counts, the highest workflow event order, and each table's latest timestamp. The SQLite side is read from a fresh copy of the live files; the PostgreSQL side from the database being switched to or left. A Migration records the first summary.
+
+Run them with Archon stopped. Stop it by the approved Restart plan, run the command, then start it again. If Archon wrote after the summary was taken, the next Switch could not see it.
 
 - `switch` sets the `DATABASE_URL` line to the Target database's URL. When Archon was on SQLite, it first records the line it replaces, or that there was none, in the skill's `state.json`. It refuses when there is no Target yet, when the skill's container is not running, and when `DATABASE_URL` names a database the skill did not configure. Never remove the user's own setting to get past that refusal; explain it and let the user decide.
+- `switch` also refuses when the databases have Diverged: either side has gained data since the last Migration, Switch or Revert. It prints what each side gained. It also refuses when it cannot tell, for example for a Target from before the skill recorded summaries. Show the user what each side gained and offer exactly the two options it prints:
+  1. The default: a fresh Migration into a new database named with the UTC date. Run `quiesce-check` and `migrate` as described under migrate. The current Target becomes a Retired target and is kept.
+  2. A plain Switch to the existing Target, copying nothing: `switch --use-existing-target`. Archon on PostgreSQL will then not see what SQLite gained.
+
+  Never offer, or attempt, a fresh Migration into the existing Target. Never use `--use-existing-target` unless the user chose it. When nothing has Diverged, `switch` copies nothing and just switches.
 - `revert` restores the recorded line exactly, or removes the line when there was none. Before that it prints how many workflow runs and conversations exist only in PostgreSQL. Tell the user those counts before you restart Archon: those runs and conversations stay in PostgreSQL, and Archon will not show them on SQLite (ADR-0001). If it warns that it could not count them, pass that on. It refuses when the line now names a database the skill did not write; the user changed it, so leave it alone.
 
 Both commands print the URL nowhere; it holds the database password. Never print, read aloud or copy the `DATABASE_URL` line or a backup's contents.
@@ -139,6 +149,17 @@ After either command succeeds:
 2. Run `archon version` on the host. Its `Database:` line must name the expected backend: `postgresql` after `switch`, `sqlite` after `revert`.
 3. Find the restarted server's database-selection line in its log: a `db.connection_..._selected` entry written after the restart (`db.connection_sqlite_selected` on SQLite). Archon's logs are under the Archon home's `logs` folder, unless the user's supervisor sends them elsewhere. It must name the same backend.
 4. Report success only when both agree with the expected backend. If either disagrees, or the log line is missing, say exactly what each showed and stop. A `DATABASE_URL` set in the shell, the user environment or a supervisor's environment can override `.env`; `switch` and `revert` warn when they see one in the shell or user environment.
+
+## status
+
+`status` shows:
+
+- the active database: what the Archon home's `.env` selects
+- the Target, and the Retired targets with the command that removes one
+- the last Rehearsal and the last passed one, with its skill and Archon versions and whether those are still current
+- whether the databases have Diverged since the last Migration, Switch or Revert
+
+It changes nothing. Show the user its output. A `DATABASE_URL` in the shell or user environment can override `.env`; `status` warns when it sees one.
 
 ## Which database is Archon using?
 

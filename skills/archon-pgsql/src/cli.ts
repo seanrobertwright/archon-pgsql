@@ -3,6 +3,7 @@ import { readHostFacts } from './config';
 import { migrateBegin, migrateCopy, migrateFinish, quiesceCheck } from './migrate';
 import { preflight, type Output } from './preflight';
 import { rehearseBegin, rehearseFinish, type Handoff } from './rehearse';
+import { status } from './status';
 import { revertToSource, switchToTarget } from './switch';
 
 const USAGE = `Usage: archon-pgsql <command>
@@ -23,11 +24,16 @@ Commands:
                        verifies it: row counts, content checksums, and Archon's own run list and
                        doctor report on both sides. A pass makes it the Target database.
                        --retry runs the next Attempt of the newest failed Migration, on its Snapshot
-  switch               Point Archon at the Target database: sets only the DATABASE_URL line of the
-                       Archon home's env file, after a backup. Restart Archon afterwards.
+  switch [--use-existing-target]
+                       Point Archon at the Target database: sets only the DATABASE_URL line of the
+                       Archon home's env file, after a backup. Restart Archon afterwards. Refuses
+                       when the databases have Diverged since the last Migration, Switch or Revert.
+                       --use-existing-target switches anyway, copying nothing
   revert               Point Archon back at its SQLite database: restores the DATABASE_URL line it
                        had before the Switch, after a backup, and first reports what exists only
-                       in PostgreSQL. Restart Archon afterwards.`;
+                       in PostgreSQL. Restart Archon afterwards.
+  status               Show the active database, the Target, the Retired targets, the last
+                       Rehearsal, and whether the databases have Diverged.`;
 
 /** Writes results to stdout, or to stderr when stdout carries data for the entry point. */
 function output(infoToStderr: boolean): Output {
@@ -68,8 +74,13 @@ async function main(args: string[]): Promise<number> {
       if (rest.length > 0) return usageError('preflight takes no arguments.');
       return preflight(readHostFacts(process.env), output(false));
     case 'switch':
-      if (rest.length > 0) return usageError('switch takes no arguments.');
-      return switchToTarget(readHostFacts(process.env), output(false));
+      if (rest.length > 1 || (rest.length === 1 && rest[0] !== '--use-existing-target')) {
+        return usageError('switch takes no arguments other than --use-existing-target.');
+      }
+      return switchToTarget(readHostFacts(process.env), output(false), { useExistingTarget: rest.length === 1 });
+    case 'status':
+      if (rest.length > 0) return usageError('status takes no arguments.');
+      return status(readHostFacts(process.env), output(false));
     case 'revert':
       if (rest.length > 0) return usageError('revert takes no arguments.');
       return revertToSource(readHostFacts(process.env), output(false));

@@ -98,3 +98,16 @@ async function fill(db: Database, options: FixtureOptions): Promise<void> {
   ).run({ item: ITEM });
   if (options.extraColumn) db.run(`UPDATE remote_agent_codebases SET legacy_note = 'kept'`);
 }
+
+/**
+ * Writes the Archon home's `server.json` as a stopped Archon leaves it: naming a process that has
+ * exited and a port nothing listens on.
+ */
+export async function writeGoneServer(home: string): Promise<void> {
+  const exited = Bun.spawn(['bun', '-e', '0']);
+  await exited.exited;
+  const listener = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+  const port = listener.port;
+  listener.stop(true);
+  await Bun.write(join(home, 'server.json'), JSON.stringify({ pid: exited.pid, port, host: '127.0.0.1' }));
+}

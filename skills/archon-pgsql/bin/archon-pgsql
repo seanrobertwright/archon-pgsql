@@ -176,9 +176,9 @@ case ${1-} in
     printf '%s\n' "$runs_json" | run_cli none quiesce-check-run "$runs_code"
     exit $?
     ;;
-  switch | revert)
+  switch | revert | status)
     # These reach the database through the PostgreSQL container's network when it is running.
-    # Revert works without it; switch then refuses.
+    # Revert and status work without it; switch then refuses.
     network=none
     if container_running; then network="container:$container"; fi
     run_cli "$network" "$@"

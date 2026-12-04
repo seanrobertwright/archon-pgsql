@@ -220,9 +220,9 @@ if ($args.Count -gt 0 -and $args[0] -eq 'quiesce-check') {
   exit $LASTEXITCODE
 }
 
-if ($args.Count -gt 0 -and ($args[0] -eq 'switch' -or $args[0] -eq 'revert')) {
+if ($args.Count -gt 0 -and ($args[0] -eq 'switch' -or $args[0] -eq 'revert' -or $args[0] -eq 'status')) {
   # These reach the database through the PostgreSQL container's network when it is running.
-  # Revert works without it; switch then refuses.
+  # Revert and status work without it; switch then refuses.
   $network = $(if (Test-ContainerRunning) { "container:$container" } else { 'none' })
   $cliArgs = Get-CliArgs $network $args
   & docker @cliArgs

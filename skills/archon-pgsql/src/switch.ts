@@ -2,6 +2,9 @@
  * Switch and Revert. Both edit one file, the Archon home's env file, and in it only the line that
  * assigns `DATABASE_URL`, after a timestamped backup (ADR-0001). Neither opens the live SQLite
  * files. Revert opens the Target's Snapshot, a copy, to count what exists only in PostgreSQL.
+ * Both record a summary of each side (the sync record), read from a fresh copy of the live SQLite
+ * files and from PostgreSQL; a Switch first refuses when either side has gained data since the
+ * last record (Diverged), unless told to use the existing Target anyway.
  */
 import { chmod, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -10,6 +13,7 @@ import * as docker from './docker';
 import { databaseUrlValue, EnvText } from './env-file';
 import { isOwnDatabaseUrl, MANAGED_LABEL, type Output } from './preflight';
 import { openSnapshot, quoteIdent } from './source';
+import { divergence, innerLogin, readSides, recordSync, refuseDiverged } from './sync';
 import {
   readCredentials,
   readState,
@@ -20,7 +24,7 @@ import {
   type StatePaths,
   type TargetRecord,
 } from './state';
-import { archonBuiltSchema, connect, databaseExists, databaseUrl, type PgLogin } from './target';
+import { archonBuiltSchema, connect, databaseExists, databaseUrl } from './target';
 import { utcStamp } from './timestamps';
 
 const ENV_FILE = '.env';
@@ -84,7 +88,7 @@ async function writeEnv(file: EnvFile, bytes: Uint8Array): Promise<void> {
 }
 
 /** The database a PostgreSQL URL names, or undefined when it is not one. */
-function urlDatabase(url: string): string | undefined {
+export function urlDatabase(url: string): string | undefined {
   try {
     const parsed = new URL(url);
     return decodeURIComponent(parsed.pathname.replace(/^\//, '')) || undefined;
@@ -115,12 +119,19 @@ function tooManyLines(facts: HostFacts, file: EnvFile, out: Output): boolean {
   return true;
 }
 
+export interface SwitchOptions {
+  /** Switch even when the databases have Diverged, without copying anything. */
+  useExistingTarget: boolean;
+}
+
 /**
  * Points Archon at the Target database: sets the `DATABASE_URL` line of the Archon home's env
- * file to the Target's URL, after a backup. Before it changes a line the skill did not write, it
- * records that line, or its absence, in the state file for Revert. Returns the exit code.
+ * file to the Target's URL, after a backup. Refuses when the databases have Diverged since the
+ * last Migration, Switch or Revert, unless `options.useExistingTarget`. Before it changes a line
+ * the skill did not write, it records that line, or its absence, in the state file for Revert.
+ * Afterwards it records both sides. Returns the exit code.
  */
-export async function switchToTarget(facts: HostFacts, out: Output): Promise<number> {
+export async function switchToTarget(facts: HostFacts, out: Output, options: SwitchOptions = { useExistingTarget: false }): Promise<number> {
   const paths = statePaths(facts.archonHome);
   const credentials = await readCredentials(paths);
   const state = await readState(paths);
@@ -161,6 +172,20 @@ export async function switchToTarget(facts: HostFacts, out: Output): Promise<num
     return 1;
   }
 
+  const sides = await readSides(facts, out, credentials, state.target.database);
+  const diverged = divergence(state.sync, state.target.database, sides);
+  if (diverged.kind !== 'same') {
+    if (!options.useExistingTarget) {
+      refuseDiverged(out, diverged, state.target.database);
+      return 1;
+    }
+    out.warn(
+      `Switching to the existing Target ${state.target.database} although ` +
+        (diverged.kind === 'diverged' ? 'the databases have Diverged' : `the skill cannot tell whether they have Diverged (${diverged.reason})`) +
+        '. Nothing is copied.',
+    );
+  }
+
   if (!ownLine) {
     // Archon is on the Source database: this line, or its absence, is what Revert returns to.
     const latest = (await readState(paths)) ?? state;
@@ -169,6 +194,7 @@ export async function switchToTarget(facts: HostFacts, out: Output): Promise<num
   const backup = file.exists ? await backupEnv(paths, file.bytes) : undefined;
   file.env.setDatabaseUrl(url);
   await writeEnv(file, file.env.toBytes());
+  await recordSync(facts, 'switch', state.target.database, sides);
 
   out.info(`Switched: ${envPath} now points Archon at the Target database ${state.target.database}.`);
   if (backup) out.info(`Backup of the previous file: ${hostPath(facts, 'archon-pgsql', 'backups', backup)}`);
@@ -211,11 +237,6 @@ async function targetIsReady(
   return true;
 }
 
-/** The login inside this container, which shares the PostgreSQL container's network. */
-function innerLogin(credentials: Credentials): PgLogin {
-  return { ...credentials, host: '127.0.0.1', port: 5432 };
-}
-
 /**
  * Points Archon back at the Source database: restores the `DATABASE_URL` line recorded at the
  * Switch, or removes the line when there was none, after a backup. First reports how many
@@ -248,6 +269,9 @@ export async function revertToSource(facts: HostFacts, out: Output): Promise<num
   }
 
   if (current !== null && credentials) await reportOnlyInTarget(facts, credentials, state, currentValue, out);
+  // Both sides as Archon leaves them, recorded once the Revert is done.
+  const left = (current === null ? undefined : urlDatabase(currentValue)) ?? state.target?.database;
+  const sides = left === undefined ? undefined : await readSides(facts, out, credentials, left);
 
   const backup = file.exists ? await backupEnv(paths, file.bytes) : undefined;
   if (original.line === null) file.env.removeDatabaseUrlLine();
@@ -259,6 +283,7 @@ export async function revertToSource(facts: HostFacts, out: Output): Promise<num
     await writeEnv(file, file.env.toBytes());
   }
 
+  if (left !== undefined && sides) await recordSync(facts, 'revert', left, sides);
   out.info(
     original.line === null
       ? `Reverted: removed the DATABASE_URL line from ${envPath}; Archon will use its SQLite database.`

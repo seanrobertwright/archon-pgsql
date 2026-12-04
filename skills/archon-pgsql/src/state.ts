@@ -1,5 +1,6 @@
 import { chmod, mkdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { SideSummary } from './summary';
 
 /** The login the skill created in its PostgreSQL container. Never printed or logged. */
 export interface Credentials {
@@ -34,6 +35,18 @@ export interface OriginalDatabaseUrl {
   fileExisted: boolean;
 }
 
+/**
+ * Both sides as they were at the last Migration, Switch or Revert, for the Target `database`. A
+ * side is null when it could not be read then (no SQLite file, or the container was down).
+ */
+export interface SyncRecord {
+  event: 'migration' | 'switch' | 'revert';
+  at: string;
+  database: string;
+  sqlite: SideSummary | null;
+  postgresql: SideSummary | null;
+}
+
 /** What the skill records about its container, the Target, and the last passed Rehearsal. */
 export interface SkillState {
   container: string;
@@ -45,6 +58,7 @@ export interface SkillState {
   /** Targets a later Migration replaced, oldest first. The skill never drops them (ADR-0004). */
   retiredTargets?: TargetRecord[];
   originalDatabaseUrl?: OriginalDatabaseUrl;
+  sync?: SyncRecord;
 }
 
 export interface StatePaths {
@@ -124,7 +138,38 @@ export async function readState(paths: StatePaths): Promise<SkillState | null> {
     }
     state.originalDatabaseUrl = { line: original.line, fileExisted: original.fileExisted };
   }
+  if (raw.sync !== undefined) {
+    const sync = parseSync(raw.sync);
+    if (!sync) throw new Error(`${paths.state} has a sync record this skill did not write.`);
+    state.sync = sync;
+  }
   return state;
+}
+
+function isCountMap(value: unknown): value is Record<string, number> {
+  return isRecord(value) && Object.values(value).every((n) => typeof n === 'number' && Number.isInteger(n) && n >= 0);
+}
+
+function parseSummary(raw: unknown): SideSummary | null | undefined {
+  if (raw === null) return null;
+  if (!isRecord(raw) || !isCountMap(raw.tables) || !isRecord(raw.latest)) return undefined;
+  const { maxEventOrder } = raw;
+  if (maxEventOrder !== null && (typeof maxEventOrder !== 'string' || !/^-?\d+$/.test(maxEventOrder))) return undefined;
+  const latest = raw.latest;
+  if (!Object.values(latest).every((v) => typeof v === 'string')) return undefined;
+  return { tables: raw.tables, maxEventOrder, latest: latest as Record<string, string> };
+}
+
+function parseSync(raw: unknown): SyncRecord | undefined {
+  if (!isRecord(raw)) return undefined;
+  const { event, at, database } = raw;
+  if ((event !== 'migration' && event !== 'switch' && event !== 'revert') || typeof at !== 'string' || typeof database !== 'string') {
+    return undefined;
+  }
+  const sqlite = parseSummary(raw.sqlite);
+  const postgresql = parseSummary(raw.postgresql);
+  if (sqlite === undefined || postgresql === undefined) return undefined;
+  return { event, at, database, sqlite, postgresql };
 }
 
 function parseTarget(raw: unknown): TargetRecord | undefined {

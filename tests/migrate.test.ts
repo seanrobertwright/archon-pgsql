@@ -11,7 +11,7 @@ import { cp, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { skillVersion } from '../skills/archon-pgsql/src/skill-version';
-import { buildArchonFixture } from './support/archon-fixture';
+import { buildArchonFixture, writeGoneServer } from './support/archon-fixture';
 import { FAKE_ARCHON, runCli, SKILL_DIR, type Names, type Run } from './support/cli';
 import { docker } from './support/docker';
 
@@ -61,12 +61,7 @@ async function stopArchon(crashed = false): Promise<void> {
   live?.close();
   live = undefined;
   for (const [file, bytes] of kept) await Bun.write(join(home, file), bytes);
-  const exited = Bun.spawn(['bun', '-e', '0']);
-  await exited.exited;
-  const listener = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
-  const port = listener.port;
-  listener.stop(true);
-  await Bun.write(join(home, 'server.json'), JSON.stringify({ pid: exited.pid, port, host: '127.0.0.1' }));
+  await writeGoneServer(home);
 }
 
 async function liveHashes(): Promise<Record<string, string>> {
