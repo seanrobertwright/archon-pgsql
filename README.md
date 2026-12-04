@@ -127,7 +127,7 @@ The tests create containers and volumes named `apg-test-*`, each test file its o
 
 ### Archon version matrix
 
-`skills/archon-pgsql/tested-archon-versions.json` lists the Archon releases the skill is tested against: three consecutive minor releases, one patch release each. `preflight` warns when the installed Archon is older than the oldest listed minor release or newer than the newest. CI reads the same file and runs one Linux job per release. Each job does the following:
+`skills/archon-pgsql/tested-archon-versions.json` lists the Archon releases the skill is tested against: consecutive minor releases, one patch release each. `preflight` warns when the installed Archon is older than the oldest listed minor release or newer than the newest. CI reads the same file and runs one Linux job per release. Each job does the following:
 
 - downloads that release's `archon` binary from its GitHub release and checks it against the release's `checksums.txt`
 - drives it in a scratch Archon home under the system temp folder (`tests/matrix/build-fixture.ts`), so Archon creates `archon.db` and writes:
