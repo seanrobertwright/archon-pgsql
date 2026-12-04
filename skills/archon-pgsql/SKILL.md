@@ -33,7 +33,7 @@ Every command prints a short result and exits non-zero on failure. Lines startin
 - `config.yaml` selects `store: files`.
 - A container named `archon-postgres` or a volume named `archon-pgdata` exists that this skill did not create. Never remove or rename it; tell the user.
 
-It warns, and carries on, when the Archon version is outside the tested range, when a registered project's `.archon/.env` sets `DATABASE_URL` (that project keeps its own database after a Switch), and when `BETTER_AUTH_SECRET` is set (web UI login becomes active on PostgreSQL). Pass every warning on to the user.
+It warns, and carries on, when the Archon version is outside the tested range (the minor releases listed in `tested-archon-versions.json`), when a registered project's `.archon/.env` sets `DATABASE_URL` (that project keeps its own database after a Switch), and when `BETTER_AUTH_SECRET` is set (web UI login becomes active on PostgreSQL). Pass every warning on to the user.
 
 When nothing refuses, it creates or reuses the skill's container: PostgreSQL 17 on `127.0.0.1` only, on port 5432 or the next free one, restarting with Docker. Running it again is safe. It prints the port and the path of the credentials file.
 

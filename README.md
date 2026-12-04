@@ -125,6 +125,26 @@ bun run test   # CLI and conversion tests against the real Docker daemon, four f
 
 The tests create containers and volumes named `apg-test-*`, each test file its own, and remove them when they finish. The `rehearse` and `migrate` tests use a stand-in for Archon (`tests/fixtures/fake-archon`) that applies Archon 0.17.1's bundled PostgreSQL schema and lists workflow runs and doctor checks from either database, so they need Bun but no Archon on the host.
 
+### Archon version matrix
+
+`skills/archon-pgsql/tested-archon-versions.json` lists the Archon releases the skill is tested against: three consecutive minor releases, one patch release each. `preflight` warns when the installed Archon is older than the oldest listed minor release or newer than the newest. CI reads the same file and runs one Linux job per release. Each job does the following:
+
+- downloads that release's `archon` binary from its GitHub release and checks it against the release's `checksums.txt`
+- drives it in a scratch Archon home under the system temp folder (`tests/matrix/build-fixture.ts`), so Archon creates `archon.db` and writes:
+  - runs that are completed, failed, cancelled, paused at an attention gate and at an approval gate, approved and finished, `running` after a crash, and `pending` behind an install hold
+  - their workflow events
+  - an API key, which Archon encrypts
+- adds the rows a release binary without an AI provider never writes (a chat conversation and its messages, and `provider_event`s) with SQL, in Archon's shape, into the tables Archon created
+- runs `rehearse`, then `quiesce-check` and `migrate` with that same release as the installed Archon, so Archon builds the PostgreSQL schema and the Verification compares row counts, content checksums, and Archon's own run list and doctor report
+
+No operator database is read or kept: the fixture is built from scratch and deleted when the job ends. To run one release locally on Linux:
+
+```sh
+ARCHON_MATRIX_VERSION=0.17.2 bun test tests/archon-matrix.test.ts
+```
+
+Without `ARCHON_MATRIX_VERSION` the file is skipped, so `bun run test` needs no network. The Windows release binary stores no API key when the key is piped to it, so the fixture builder fails on Windows. Windows path handling is covered by unit tests instead (`tests/config.test.ts`).
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).

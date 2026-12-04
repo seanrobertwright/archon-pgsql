@@ -23,3 +23,36 @@ jobs:
       - name: shellcheck
         run: shellcheck install.sh skills/archon-pgsql/bin/archon-pgsql scripts/check-banned-strings.sh .githooks/pre-commit tests/fixtures/fake-archon/archon
       - run: bun run test
+
+  # The Archon releases the skill is tested against, from the same file preflight reads.
+  archon-versions:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      versions: ${{ steps.list.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: echo "versions=$(jq -c . skills/archon-pgsql/tested-archon-versions.json)" >> "$GITHUB_OUTPUT"
+
+  # For each release: build a fixture database with that Archon, then rehearse and migrate it.
+  archon-matrix:
+    name: archon ${{ matrix.archon }}
+    needs: archon-versions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        archon: ${{ fromJSON(needs.archon-versions.outputs.versions) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - run: bun test tests/archon-matrix.test.ts
+        env:
+          ARCHON_MATRIX_VERSION: ${{ matrix.archon }}

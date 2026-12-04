@@ -2,7 +2,8 @@
  * The conversion module: SQLite values to PostgreSQL values, chosen by the PostgreSQL column type,
  * and the canonical text that the row checks compare on both sides.
  *
- * - UUIDs are lowercased.
+ * - UUIDs are lowercased; an id of 32 hex digits with no dashes, as Archon's SQLite defaults make
+ *   it, is written in PostgreSQL's dashed form.
  * - Timestamps without a zone are read as UTC.
  * - JSON is validated; its canonical text has sorted keys.
  * - 0 and 1 become false and true.
@@ -48,7 +49,18 @@ export function pgTypeOf(dataType: string): PgType | undefined {
   return Object.hasOwn(DATA_TYPES, dataType) ? DATA_TYPES[dataType] : undefined;
 }
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const UUID = /^([0-9a-f]{8})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{12})$|^([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{12})$/i;
+
+/**
+ * `text` as PostgreSQL prints a uuid (lower case, dashed) when it is a UUID, dashed or as 32 bare
+ * hex digits; otherwise undefined.
+ */
+export function asUuid(text: string): string | undefined {
+  const match = UUID.exec(text);
+  if (!match) return undefined;
+  const groups = match[1] === undefined ? match.slice(6, 11) : match.slice(1, 6);
+  return groups.join('-').toLowerCase();
+}
 const INTEGER_TEXT = /^-?\d+$/;
 const RANGES: Record<'smallint' | 'integer' | 'bigint', [bigint, bigint]> = {
   smallint: [-32768n, 32767n],
@@ -112,8 +124,7 @@ export function toPg(value: SqliteValue, type: PgType): string | null {
   let text: string;
   switch (type) {
     case 'uuid':
-      text = asText(value, type).toLowerCase();
-      if (!UUID.test(text)) fail(value, type, 'not a UUID');
+      text = asUuid(asText(value, type)) ?? fail(value, type, 'not a UUID');
       break;
     case 'timestamp':
     case 'timestamptz':
@@ -159,7 +170,7 @@ function canonicalTimestamp(text: string, type: PgType): string {
 function canonicalOf(text: string, type: PgType): string {
   switch (type) {
     case 'uuid':
-      return text.toLowerCase();
+      return asUuid(text) ?? text.toLowerCase();
     case 'timestamp':
     case 'timestamptz':
       return canonicalTimestamp(text, type);

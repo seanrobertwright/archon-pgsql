@@ -22,6 +22,14 @@ describe('compareRuns', () => {
     expect(compareRuns(sqlite, pg)).toBeNull();
   });
 
+  test("an id of 32 hex digits, as Archon's SQLite defaults make it, matches its dashed PostgreSQL form", () => {
+    const bare = '9db29f49a096d5d046778f7b8768791c';
+    const dashed = '9db29f49-a096-d5d0-4677-8f7b8768791c';
+    const sqlite = runs([{ id: bare.toUpperCase(), codebase_id: bare, status: 'paused' }]);
+    const pg = runs([{ id: dashed, codebase_id: dashed, status: 'paused' }]);
+    expect(compareRuns(sqlite, pg)).toBeNull();
+  });
+
   test('names the differing fields and runs, never the values', () => {
     const sqlite = runs([{ id: RUN_A, status: 'paused', user_message: 'secret words' }]);
     const pg = runs([{ id: RUN_A, status: 'failed', user_message: 'other words' }]);
